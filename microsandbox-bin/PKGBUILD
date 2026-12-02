@@ -2,7 +2,7 @@
 
 pkgname=microsandbox-bin
 _pkgname=microsandbox
-pkgver=0.8.3
+pkgver=0.8.4
 pkgrel=1
 pkgdesc='Local microVM runtime for untrusted workloads such as AI agents'
 arch=('x86_64')
@@ -16,7 +16,7 @@ options=('!debug')
 # libkrunfw fork. msb only loads that exact file beside itself, so the system
 # libkrunfw (a different kernel build and version) cannot replace it.
 source=("$_pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/$_pkgname-linux-x86_64.tar.gz")
-sha256sums=('aae2bec648890ee8a278fe060981c2b2dad313302529860b0d924ec487add12d')
+sha256sums=('1061fdaff3012ce365ba9bbaf2efeb065d2f0eb9666e4e91253412f9b18533c0')
 
 check() {
   HOME="$srcdir/home" "$srcdir/msb" --version
