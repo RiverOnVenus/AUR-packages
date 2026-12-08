@@ -65,31 +65,39 @@ def load_published_packages(db_path: Path | None) -> dict[str, PublishedPkg]:
     if not db_path or not db_path.is_file():
         return {}
     packages: dict[str, PublishedPkg] = {}
-    with tarfile.open(db_path, "r:*") as tf:
-        for member in tf.getmembers():
-            if not member.name.endswith("/desc"):
-                continue
-            fh = tf.extractfile(member)
-            if fh is None:
-                continue
-            text = fh.read().decode("utf-8", errors="replace")
-            name = ""
-            ver = ""
-            builddate = ""
-            section = ""
-            for raw in text.splitlines():
-                line = raw.strip()
-                if line.startswith("%") and line.endswith("%"):
-                    section = line
-                elif line:
-                    if section == "%NAME%" and not name:
-                        name = line
-                    elif section == "%VERSION%" and not ver:
-                        ver = line
-                    elif section == "%BUILDDATE%" and not builddate:
-                        builddate = line
-            if name and ver:
-                packages[name] = PublishedPkg(version=ver, builddate=builddate)
+    try:
+        with tarfile.open(db_path, "r:*") as tf:
+            for member in tf.getmembers():
+                if not member.name.endswith("/desc"):
+                    continue
+                fh = tf.extractfile(member)
+                if fh is None:
+                    continue
+                text = fh.read().decode("utf-8", errors="replace")
+                name = ""
+                ver = ""
+                builddate = ""
+                section = ""
+                for raw in text.splitlines():
+                    line = raw.strip()
+                    if line.startswith("%") and line.endswith("%"):
+                        section = line
+                    elif line:
+                        if section == "%NAME%" and not name:
+                            name = line
+                        elif section == "%VERSION%" and not ver:
+                            ver = line
+                        elif section == "%BUILDDATE%" and not builddate:
+                            builddate = line
+                if name and ver:
+                    packages[name] = PublishedPkg(version=ver, builddate=builddate)
+    except (tarfile.TarError, EOFError, OSError) as exc:
+        print(
+            f"Warning: unreadable release database {db_path} ({exc}); "
+            "treating DB as unavailable",
+            file=sys.stderr,
+        )
+        return {}
     return packages
 
 
@@ -298,7 +306,11 @@ def main() -> int:
     prev_state: dict[str, Any] = {}
     if args.state_in and args.state_in.is_file():
         try:
-            prev_state = json.loads(args.state_in.read_text(encoding="utf-8"))
+            loaded_state = json.loads(args.state_in.read_text(encoding="utf-8"))
+            if isinstance(loaded_state, dict):
+                prev_state = loaded_state
+            else:
+                print("Warning: ignoring non-object cached state", file=sys.stderr)
         except Exception as exc:
             print(f"Warning: ignoring unreadable cached state: {exc}", file=sys.stderr)
 
