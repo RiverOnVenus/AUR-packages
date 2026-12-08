@@ -18,6 +18,13 @@ set -euo pipefail
 repo_root=$1
 work_dir=$2
 
+restore_ownership() {
+  if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ -d "$work_dir" ]; then
+    chown -R "${HOST_UID}:${HOST_GID}" "$work_dir" 2>/dev/null || true
+  fi
+}
+trap restore_ownership EXIT
+
 shopt -s nullglob
 cd "$work_dir"
 
@@ -71,7 +78,3 @@ if [ "$changed" -eq 1 ]; then
 fi
 
 echo "$changed" > changed
-
-if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
-  chown -R "${HOST_UID}:${HOST_GID}" "$work_dir" 2>/dev/null || true
-fi

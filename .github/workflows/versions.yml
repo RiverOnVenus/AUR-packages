@@ -82,10 +82,13 @@ jobs:
           docker run --rm \
             -e HOME=/tmp \
             -e XDG_CACHE_HOME=/tmp/cache \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
             -v "$PWD:/repo:ro" \
             -v "$RUNNER_TEMP/versions:/out" \
             -w /repo \
             "$IMAGE" bash -euo pipefail -c '
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /out 2>/dev/null || true'\'' EXIT
               if ! command -v pkgctl >/dev/null 2>&1 || ! command -v nvchecker >/dev/null 2>&1; then
                 sed -i "s/^#\?ParallelDownloads.*/ParallelDownloads = 10/" /etc/pacman.conf
                 pacman -Syu --noconfirm --needed nvchecker devtools git
@@ -111,6 +114,7 @@ jobs:
               "$RUNNER_TEMP/versions/updates.json" > "$RUNNER_TEMP/versions/updates.filtered"
             mv "$RUNNER_TEMP/versions/updates.filtered" "$RUNNER_TEMP/versions/updates.json"
           else
+            rm -f "$RUNNER_TEMP/versions/updates.json"
             echo '[]' > "$RUNNER_TEMP/versions/updates.json"
             printf '%s\n' '[{"pkgbase":"pkgctl","status":"failure","message":"pkgctl produced no valid JSON"}]' \
               > "$RUNNER_TEMP/versions/failures.json"
