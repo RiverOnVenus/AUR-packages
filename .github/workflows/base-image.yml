@@ -1,0 +1,79 @@
+name: "Build CI base images"
+
+# Rebuilds pre-upgraded Arch Linux CI images daily so package builds and version
+# checks avoid repeated Docker Hub pulls and full base-devel upgrades on every run.
+on:
+  schedule:
+    # 04:07 UTC is 12:07 UTC+8, off the top of the hour.
+    - cron: "7 4 * * *"
+  push:
+    branches: [master]
+    paths:
+      - ".github/docker/**"
+      - ".github/workflows/base-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: base-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build and push builder & tools images
+        env:
+          OWNER_RAW: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          owner=$(tr '[:upper:]' '[:lower:]' <<< "$OWNER_RAW")
+          builder_img="ghcr.io/${owner}/aur-builder:latest"
+          tools_img="ghcr.io/${owner}/aur-tools:latest"
+          source_label="org.opencontainers.image.source=https://github.com/${REPO}"
+
+          echo "::group::Build aur-builder"
+          docker build \
+            --pull \
+            --target builder \
+            --label "$source_label" \
+            -t "$builder_img" \
+            -f .github/docker/Dockerfile \
+            .github/docker
+          echo "::endgroup::"
+
+          echo "::group::Build aur-tools"
+          docker build \
+            --target tools \
+            --label "$source_label" \
+            -t "$tools_img" \
+            -f .github/docker/Dockerfile \
+            .github/docker
+          echo "::endgroup::"
+
+          echo "::group::Push images"
+          docker push "$builder_img"
+          docker push "$tools_img"
+          echo "::endgroup::"
+
+          {
+            echo "## CI Base Images Updated"
+            echo
+            echo "- \`$builder_img\`"
+            echo "- \`$tools_img\`"
+          } >> "$GITHUB_STEP_SUMMARY"
