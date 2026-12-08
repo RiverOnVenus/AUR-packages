@@ -1,7 +1,8 @@
 name: "Lint and PR Validation"
 
 # Fast static checks on every push and pull request, plus clean dry-run package
-# builds for changed packages on pull requests (never publishing or pushing).
+# builds for changed packages (both independent and dependent stages) on pull
+# requests without publishing or pushing to the AUR.
 on:
   pull_request:
     branches: [master]
@@ -47,6 +48,8 @@ jobs:
     outputs:
       stage1_count: ${{ steps.gen.outputs.stage1_count }}
       matrix: ${{ steps.gen.outputs.matrix }}
+      stage2_count: ${{ steps.gen.outputs.stage2_count }}
+      stage2_packages: ${{ steps.gen.outputs.stage2_packages }}
 
   pr-build:
     runs-on: ubuntu-latest
@@ -93,4 +96,110 @@ jobs:
             -v "$PWD/out:/out" \
             -v "$RUNNER_TEMP/work:/work" \
             "$IMAGE" bash /build-package.sh /src /out
+
+          find out -mindepth 1 ! -type f -print -delete
+          shopt -s nullglob
+          for f in out/*; do
+            name=$(basename "$f")
+            safe=$(sed -e 's/[^A-Za-z0-9._-]/_/g' <<< "$name")
+            [ "$name" = "$safe" ] || mv "$f" "out/$safe"
+          done
           ls -lh out
+
+      - uses: actions/upload-artifact@v7
+        if: needs.pr-matrix.outputs.stage2_count != '0'
+        with:
+          name: pr-pkg-${{ matrix.name }}
+          path: out/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+  pr-build-dependent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: [lint, pr-matrix, pr-build]
+    if: always() && !cancelled() && github.event_name == 'pull_request' &&
+      needs.lint.result == 'success' &&
+      needs.pr-matrix.result == 'success' &&
+      needs.pr-matrix.outputs.stage2_count != '0' &&
+      (needs.pr-build.result == 'success' || needs.pr-build.result == 'skipped')
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: pr-pkg-*
+          merge-multiple: true
+          path: local-repo
+
+      - name: Resolve builder image
+        id: img
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          image=$(resolve_image aur-builder archlinux:base-devel)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Dry-run build dependent packages in topological order
+        env:
+          STAGE2_PACKAGES: ${{ needs.pr-matrix.outputs.stage2_packages }}
+          IMAGE: ${{ steps.img.outputs.image }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/zhui-arch
+          PACKAGER: "RiverOnVenus <aur@zhui.dev>"
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p local-repo
+
+          refresh_local_db() {
+            local pkgs=(local-repo/*.pkg.tar.zst)
+            if [ ${#pkgs[@]} -gt 0 ]; then
+              docker run --rm --network=none --user "$(id -u):$(id -g)" \
+                -v "$PWD/local-repo:/local-repo" \
+                "$IMAGE" bash -c 'cd /local-repo && rm -f ci-local.db* ci-local.files* && repo-add ci-local.db.tar.gz *.pkg.tar.zst'
+            fi
+          }
+
+          refresh_local_db
+
+          read -r -a pkgs <<< "$STAGE2_PACKAGES"
+          failed=0
+          for pkg in "${pkgs[@]}"; do
+            echo "::group::PR Stage 2 build: $pkg"
+            rm -rf out "$RUNNER_TEMP/work"
+            mkdir -p out "$RUNNER_TEMP/work"
+            if docker run --rm \
+              -e PACKAGER \
+              -e REPO_URL \
+              -e "HOST_UID=$(id -u)" \
+              -e "HOST_GID=$(id -g)" \
+              -v "$PWD/$pkg:/src:ro" \
+              -v "$PWD/.github/scripts/build-package.sh:/build-package.sh:ro" \
+              -v "$PWD/out:/out" \
+              -v "$PWD/local-repo:/local-repo:ro" \
+              -v "$RUNNER_TEMP/work:/work" \
+              "$IMAGE" bash /build-package.sh /src /out /local-repo; then
+              find out -mindepth 1 ! -type f -print -delete
+              for f in out/*.pkg.tar.zst; do
+                name=$(basename "$f")
+                safe=$(sed -e 's/[^A-Za-z0-9._-]/_/g' <<< "$name")
+                [ "$name" = "$safe" ] || mv "$f" "out/$safe"
+                cp "out/$safe" "local-repo/$safe"
+              done
+              refresh_local_db
+            else
+              echo "::error::PR stage 2 build failed for $pkg"
+              failed=$((failed + 1))
+            fi
+            echo "::endgroup::"
+          done
+
+          [ "$failed" -eq 0 ]

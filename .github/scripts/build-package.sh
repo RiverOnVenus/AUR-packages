@@ -15,8 +15,11 @@ out=$2
 local_repo=${3:-}
 
 cleanup_ownership() {
+  # Clean scratch tree inside the container before exit so the host runner
+  # (whose UID may differ from builder) never hits Permission denied on cleanup.
+  rm -rf /work/pkg 2>/dev/null || true
   if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
-    for dir in "$out" /cache/cargo /cache/gomod; do
+    for dir in "$out" /work /cache/cargo /cache/gomod; do
       if [ -d "$dir" ]; then
         chmod -R u+rwX,go+rX "$dir" 2>/dev/null || true
         chown -R "${HOST_UID}:${HOST_GID}" "$dir" 2>/dev/null || true

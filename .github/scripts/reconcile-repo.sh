@@ -71,3 +71,7 @@ if [ "$changed" -eq 1 ]; then
 fi
 
 echo "$changed" > changed
+
+if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+  chown -R "${HOST_UID}:${HOST_GID}" "$work_dir" 2>/dev/null || true
+fi

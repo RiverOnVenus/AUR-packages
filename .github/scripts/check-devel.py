@@ -2,13 +2,22 @@
 """Smart VCS package change detector for devel.yml.
 
 Instead of blindly dispatching all ~24 VCS packages every day, this script:
-1. Parses zhui-arch.db to read currently published package versions.
+1. Parses zhui-arch.db to read currently published package versions and
+   %BUILDDATE% timestamps.
 2. Resolves moving git+ sources from every VCS PKGBUILD (in a clean subshell
    with no tokens in the environment).
 3. Runs `git ls-remote` in parallel (16 threads) across all upstream URLs (~2s).
 4. Dispatches only packages that are missing from zhui-arch.db, whose upstream
-   HEAD differs from the published version or cached multi-source refs, or whose
-   upstream could not be verified (fail-safe: never silently skip on error).
+   HEAD differs from the published version or confirmed multi-source refs, or
+   whose upstream could not be verified (fail-safe: never silently skip on error).
+
+For multi-source VCS packages (e.g. plasma6-wallpapers-wallpaper-engine-git),
+state is tracked with explicit confirmation against zhui-arch.db %BUILDDATE%:
+a newly detected secondary-repo change is stored as `pending_refs` paired with
+the DB's current `pending_base_builddate`, and is ONLY promoted to
+`confirmed_refs` on a subsequent run after zhui-arch.db shows a newer
+%BUILDDATE% (proving publication actually succeeded). If a dispatched build
+fails, %BUILDDATE% stays unchanged and the next run automatically retries it.
 """
 
 from __future__ import annotations
@@ -22,13 +31,21 @@ import subprocess
 import sys
 import tarfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 VCS_NON_GIT_PREFIXES = ("svn+", "hg+", "bzr+", "fossil+")
 PKGVER_FN_RE = re.compile(r"^[ \t]*pkgver[ \t]*\(\)", re.M)
 # Matches trailing commit hashes in Arch VCS versions such as:
 #   r35.3b43056-1, 1.9.2.r3.gab3eb1e-1, 20261101.r12.g1234abc-1
 HASH_SUFFIX_RE = re.compile(r"(?:^|[._-])g?([0-9a-f]{7,40})(?:-\d+)?$", re.I)
+
+
+@dataclass(frozen=True)
+class PublishedPkg:
+    version: str
+    builddate: str
 
 
 def find_vcs_packages() -> list[str]:
@@ -43,11 +60,11 @@ def find_vcs_packages() -> list[str]:
     return pkgs
 
 
-def load_published_versions(db_path: Path | None) -> dict[str, str]:
-    """Parse pacman sync database (.db / .db.tar.gz) -> {pkgname: version}."""
+def load_published_packages(db_path: Path | None) -> dict[str, PublishedPkg]:
+    """Parse pacman sync database (.db / .db.tar.gz) -> {pkgname: PublishedPkg}."""
     if not db_path or not db_path.is_file():
         return {}
-    versions: dict[str, str] = {}
+    packages: dict[str, PublishedPkg] = {}
     with tarfile.open(db_path, "r:*") as tf:
         for member in tf.getmembers():
             if not member.name.endswith("/desc"):
@@ -58,6 +75,7 @@ def load_published_versions(db_path: Path | None) -> dict[str, str]:
             text = fh.read().decode("utf-8", errors="replace")
             name = ""
             ver = ""
+            builddate = ""
             section = ""
             for raw in text.splitlines():
                 line = raw.strip()
@@ -68,9 +86,11 @@ def load_published_versions(db_path: Path | None) -> dict[str, str]:
                         name = line
                     elif section == "%VERSION%" and not ver:
                         ver = line
+                    elif section == "%BUILDDATE%" and not builddate:
+                        builddate = line
             if name and ver:
-                versions[name] = ver
-    return versions
+                packages[name] = PublishedPkg(version=ver, builddate=builddate)
+    return packages
 
 
 def extract_pkg_metadata(pkgs: list[str]) -> dict[str, dict[str, list[str]]]:
@@ -181,6 +201,83 @@ def version_matches_sha(published_ver: str, remote_sha: str) -> bool:
     return remote_sha.lower().startswith(short_hash)
 
 
+def normalize_pkg_state(raw_entry: Any) -> dict[str, Any]:
+    """Normalize a cached state entry into the confirmed/pending schema."""
+    if not isinstance(raw_entry, dict):
+        return {"confirmed_refs": None, "pending_refs": None, "pending_base_builddate": None}
+    if "confirmed_refs" in raw_entry or "pending_refs" in raw_entry:
+        return {
+            "confirmed_refs": raw_entry.get("confirmed_refs"),
+            "pending_refs": raw_entry.get("pending_refs"),
+            "pending_base_builddate": raw_entry.get("pending_base_builddate"),
+        }
+    # Legacy flat {url#ref: sha} format: treat as confirmed.
+    return {"confirmed_refs": raw_entry, "pending_refs": None, "pending_base_builddate": None}
+
+
+def evaluate_multi_source(
+    pkg: str,
+    cur_map: dict[str, str],
+    pub_builddate: str,
+    prev_entry: Any,
+    primary_sha: str,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Evaluate a multi-source VCS package with publication-confirmed state.
+
+    Returns (should_build, reason, updated_state_entry).
+    A pending ref snapshot is only promoted to confirmed_refs once zhui-arch.db
+    reports a %BUILDDATE% newer than pending_base_builddate, guaranteeing that
+    failed builds are retried on the next run instead of being skipped.
+    """
+    state = normalize_pkg_state(prev_entry)
+    confirmed = state["confirmed_refs"]
+    pending = state["pending_refs"]
+    pending_base = state["pending_base_builddate"]
+
+    # Promote pending refs only when the DB shows a new build was actually published.
+    if pending is not None and pub_builddate and pending_base and pub_builddate != pending_base:
+        confirmed = pending
+        pending = None
+        pending_base = None
+
+    if confirmed is None:
+        return (
+            True,
+            f"awaiting confirmed multi-source build ({len(cur_map)} repos)",
+            {
+                "confirmed_refs": None,
+                "pending_refs": cur_map,
+                "pending_base_builddate": pub_builddate or None,
+            },
+        )
+
+    if confirmed != cur_map:
+        detail = (
+            f"retrying pending multi-source build ({len(cur_map)} repos)"
+            if pending is not None
+            else f"secondary/submodule repo changed ({len(cur_map)} repos)"
+        )
+        return (
+            True,
+            detail,
+            {
+                "confirmed_refs": confirmed,
+                "pending_refs": cur_map,
+                "pending_base_builddate": pub_builddate or None,
+            },
+        )
+
+    return (
+        False,
+        f"unchanged ({len(cur_map)} repos @ `{primary_sha[:7]}`)",
+        {
+            "confirmed_refs": confirmed,
+            "pending_refs": None,
+            "pending_base_builddate": None,
+        },
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", type=Path, default=None, help="Path to zhui-arch.db")
@@ -195,10 +292,10 @@ def main() -> int:
         _write_outputs([], [])
         return 0
 
-    published = load_published_versions(args.db)
+    published = load_published_packages(args.db)
     print(f"Loaded {len(published)} published package versions from DB")
 
-    prev_state: dict[str, dict[str, str]] = {}
+    prev_state: dict[str, Any] = {}
     if args.state_in and args.state_in.is_file():
         try:
             prev_state = json.loads(args.state_in.read_text(encoding="utf-8"))
@@ -227,7 +324,7 @@ def main() -> int:
 
     to_build: list[str] = []
     rows: list[tuple[str, str, str]] = []
-    new_state: dict[str, dict[str, str]] = dict(prev_state)
+    new_state: dict[str, Any] = dict(prev_state)
 
     for p in vcs_pkgs:
         names = meta[p]["names"] or [p]
@@ -266,31 +363,33 @@ def main() -> int:
 
         primary_key = f"{git_refs[0][0]}#{git_refs[0][1]}"
         primary_sha = cur_map[primary_key]
-        pub_ver = published[names[0]]
+        pub = published[names[0]]
 
-        if not version_matches_sha(pub_ver, primary_sha):
+        if not version_matches_sha(pub.version, primary_sha):
             to_build.append(p)
-            rows.append((p, "build", f"new upstream commit `{primary_sha[:7]}` (DB: `{pub_ver}`)"))
-            # Do not overwrite prev_state until build actually publishes to DB.
+            rows.append((p, "build", f"new upstream commit `{primary_sha[:7]}` (DB: `{pub.version}`)"))
+            if len(git_refs) > 1:
+                st = normalize_pkg_state(prev_state.get(p))
+                new_state[p] = {
+                    "confirmed_refs": st["confirmed_refs"],
+                    "pending_refs": cur_map,
+                    "pending_base_builddate": pub.builddate or None,
+                }
             continue
 
         if len(git_refs) > 1:
-            old_map = prev_state.get(p)
-            if old_map is None:
+            should_build, detail, updated = evaluate_multi_source(
+                p, cur_map, pub.builddate, prev_state.get(p), primary_sha
+            )
+            new_state[p] = updated
+            if should_build:
                 to_build.append(p)
-                new_state[p] = cur_map
-                rows.append((p, "build", f"initializing multi-source cache ({len(git_refs)} repos)"))
-                continue
-            if old_map != cur_map:
-                to_build.append(p)
-                new_state[p] = cur_map
-                rows.append((p, "build", f"secondary/submodule repo changed ({len(git_refs)} repos)"))
-                continue
-            rows.append((p, "skip", f"unchanged ({len(git_refs)} repos @ `{primary_sha[:7]}`)"))
+                rows.append((p, "build", detail))
+            else:
+                rows.append((p, "skip", detail))
             continue
 
-        new_state[p] = cur_map
-        rows.append((p, "skip", f"unchanged (`{pub_ver}` matches `{primary_sha[:7]}`)"))
+        rows.append((p, "skip", f"unchanged (`{pub.version}` matches `{primary_sha[:7]}`)"))
 
     if args.state_out:
         args.state_out.parent.mkdir(parents=True, exist_ok=True)

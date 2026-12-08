@@ -275,7 +275,7 @@ jobs:
           refresh_local_db() {
             local pkgs=(local-repo/*.pkg.tar.zst)
             if [ ${#pkgs[@]} -gt 0 ]; then
-              docker run --rm --network=none \
+              docker run --rm --network=none --user "$(id -u):$(id -g)" \
                 -v "$PWD/local-repo:/local-repo" \
                 "$IMAGE" bash -c 'cd /local-repo && rm -f ci-local.db* ci-local.files* && repo-add ci-local.db.tar.gz *.pkg.tar.zst'
             fi
@@ -523,6 +523,8 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm --network=none \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
             -v "$PWD:/repo:ro" \
             -v "$PWD/work:/work" \
             "$IMAGE" bash /repo/.github/scripts/reconcile-repo.sh /repo /work
