@@ -24,6 +24,7 @@ concurrency:
 jobs:
   generate-matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: read
       contents: read
@@ -31,6 +32,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
+
       - name: Generate matrix
         id: gen-matrix
         env:
@@ -39,115 +42,28 @@ jobs:
           # Empty on a push, so only an explicit "false" turns AUR pushes off.
           PUSH_AUR: ${{ github.event.inputs.aur }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          parse_aur() { sed -e 's/^[[:space:]]*//' -e 's/#.*//' -e 's/[[:space:]]*$//' | grep -v '^$'; }
-          mapfile -t aur < <(parse_aur < aur-packages.txt)
-          for p in "${aur[@]}"; do
-            if [ ! -f "$p/PKGBUILD" ]; then
-              echo "::error::aur-packages.txt entry has no PKGBUILD: $p"
-              exit 1
-            fi
-          done
-
-          # Diff against the last fully successful push rather than this push's
-          # parent: a pending run replaced in the concurrency queue, a failed
-          # build or an AUR outage is then retried by the next push.
-          base=""
-          scope=all
-          if [ "$EVENT" = "push" ]; then
-            if ! base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/push_aur.yml/runs?branch=master&event=push&status=success&per_page=1" \
-              --jq '.workflow_runs[0].head_sha // empty'); then
-              echo "::error::could not read the last successful run"
-              exit 1
-            fi
-            if [ -z "$base" ]; then
-              echo "no successful push run found, building everything"
-            elif git merge-base --is-ancestor "$base" "$GITHUB_SHA"; then
-              echo "diffing against last successful push: $base"
-              scope=diff
-            elif git merge-base --is-ancestor "$GITHUB_SHA" "$base"; then
-              # Re-running an old run must not publish its older tree.
-              echo "$GITHUB_SHA is older than the last successful push $base, nothing to do"
-              scope=none
-            else
-              echo "last successful push $base is not in this history, building everything"
-            fi
-          fi
-
-          candidates=()
-          if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$REQUESTED" ]; then
-            read -r -a candidates <<< "$REQUESTED"
-            for p in "${candidates[@]}"; do
-              case "$p" in
-                */*|.|..)
-                  echo "::error::invalid requested package: $p"
-                  exit 1
-                  ;;
-              esac
-              if [ ! -f "$p/PKGBUILD" ]; then
-                echo "::error::requested package has no PKGBUILD: $p"
-                exit 1
-              fi
-            done
-          elif [ "$scope" = "none" ]; then
-            :
-          elif [ "$scope" = "diff" ]; then
-            mapfile -t changed < <(git diff --name-only "$base" "$GITHUB_SHA" | grep -v '/\.nvchecker\.toml$' || true)
-            mapfile -t dirs < <(printf '%s\n' "${changed[@]}" | cut -d/ -f1 | sort -u)
-            # A push that only edits the whitelist must still build the packages
-            # it added, otherwise they never reach the AUR.
-            added=()
-            if printf '%s\n' "${changed[@]}" | grep -qx 'aur-packages.txt'; then
-              mapfile -t old_aur < <(git show "$base:aur-packages.txt" 2>/dev/null | parse_aur || true)
-              mapfile -t added < <(comm -13 <(printf '%s\n' "${old_aur[@]}" | sort -u) <(printf '%s\n' "${aur[@]}" | sort -u))
-            fi
-            mapfile -t candidates < <(
-              {
-                printf '%s\n' "${dirs[@]}"
-                printf '%s\n' "${added[@]}"
-              } | grep -v '^$' | sort -u
-            )
-          else
-            mapfile -t candidates < <(find . -maxdepth 1 -mindepth 1 -type d -printf '%f\n' | sort)
-          fi
-
-          build=()
-          push=()
-          for p in "${candidates[@]}"; do
-            [ -f "$p/PKGBUILD" ] || continue
-            build+=("$p")
-            if [ "$PUSH_AUR" != "false" ] && printf '%s\n' "${aur[@]}" | grep -qxF "$p"; then
-              push+=("$p")
-            fi
-          done
-
-          to_matrix() {
-            if [ $# -gt 0 ]; then
-              printf '%s\n' "$@" | jq -R '{name: .}' | jq -cs '{include: .}'
-            else
-              echo '{"include":[]}'
-            fi
-          }
-          {
-            echo "count=${#build[@]}"
-            echo "matrix=$(to_matrix "${build[@]}")"
-            echo "aur_count=${#push[@]}"
-            echo "aur_matrix=$(to_matrix "${push[@]}")"
-          } >> "$GITHUB_OUTPUT"
+        run: python3 .github/scripts/generate-matrix.py
     outputs:
-      matrix: ${{ steps.gen-matrix.outputs.matrix }}
       count: ${{ steps.gen-matrix.outputs.count }}
-      aur_matrix: ${{ steps.gen-matrix.outputs.aur_matrix }}
+      stage1_count: ${{ steps.gen-matrix.outputs.stage1_count }}
+      matrix: ${{ steps.gen-matrix.outputs.matrix }}
+      stage2_count: ${{ steps.gen-matrix.outputs.stage2_count }}
+      stage2_packages: ${{ steps.gen-matrix.outputs.stage2_packages }}
       aur_count: ${{ steps.gen-matrix.outputs.aur_count }}
+      aur_packages: ${{ steps.gen-matrix.outputs.aur_packages }}
+      has_deletions: ${{ steps.gen-matrix.outputs.has_deletions }}
 
   preflight:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs: generate-matrix
     # Only pushes to the AUR depend on it, so an AUR outage cannot hold up
     # packages that are served from the personal repository alone.
     if: github.ref == 'refs/heads/master' && needs.generate-matrix.outputs.aur_count != '0'
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install SSH key
         # Pinned to v2 as of 2026-10; bump deliberately.
@@ -158,50 +74,61 @@ jobs:
 
       - name: Verify AUR maintainership
         run: |
-          set -o pipefail
-          parse_aur() { sed -e 's/^[[:space:]]*//' -e 's/#.*//' -e 's/[[:space:]]*$//' | grep -v '^$'; }
-          mapfile -t listed < <(parse_aur < aur-packages.txt)
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          mapfile -t listed < <(parse_list < aur-packages.txt)
 
           # list-repos prints one package base per line, with a leading space.
-          if ! ssh -o BatchMode=yes aur@aur.archlinux.org list-repos |
-            awk '{print $1}' | sort -u > /tmp/owned; then
+          if ! retry 3 5 sh -c 'ssh -o BatchMode=yes -o ConnectTimeout=15 aur@aur.archlinux.org list-repos | awk "{print \$1}" | sort -u > /tmp/owned'; then
             echo "::error::could not read the AUR package list"
             exit 1
           fi
 
           owned=0
-          new=0
-          foreign=0
+          unowned=()
           for pkg in "${listed[@]}"; do
             if grep -qxF "$pkg" /tmp/owned; then
               owned=$((owned + 1))
-              continue
-            fi
-
-            # A name that is not on the AUR yet is created by its first push.
-            if ! rpc=$(curl -fsS --retry 3 --retry-delay 2 --max-time 20 \
-              --get --data-urlencode "arg[]=$pkg" \
-              https://aur.archlinux.org/rpc/v5/info); then
-              echo "::error::AUR RPC failed while checking $pkg"
-              foreign=$((foreign + 1))
-              continue
-            fi
-            if [ "$(jq -r '.resultcount' <<<"$rpc")" = "0" ]; then
-              echo "$pkg is not on the AUR yet and will be created"
-              new=$((new + 1))
             else
-              echo "::error::$pkg exists on the AUR but is not maintained by this account"
-              foreign=$((foreign + 1))
+              unowned+=("$pkg")
             fi
           done
+
+          new=0
+          foreign=0
+          if [ ${#unowned[@]} -gt 0 ]; then
+            # Batch all unowned lookups into a single AUR RPC v5 request.
+            curl_args=(-fsS --retry 3 --retry-delay 2 --max-time 20 --get)
+            for pkg in "${unowned[@]}"; do
+              curl_args+=(--data-urlencode "arg[]=$pkg")
+            done
+            if ! rpc=$(curl "${curl_args[@]}" https://aur.archlinux.org/rpc/v5/info); then
+              echo "::error::AUR RPC failed while checking unowned packages"
+              exit 1
+            fi
+            mapfile -t existing < <(jq -r '.results[].Name // empty' <<< "$rpc" | sort -u)
+            for pkg in "${unowned[@]}"; do
+              if printf '%s\n' "${existing[@]}" | grep -qxF "$pkg"; then
+                echo "::error::$pkg exists on the AUR but is not maintained by this account"
+                foreign=$((foreign + 1))
+              else
+                echo "$pkg is not on the AUR yet and will be created"
+                new=$((new + 1))
+              fi
+            done
+          fi
 
           echo "checked ${#listed[@]} whitelisted packages: ${owned} owned, ${new} new, ${foreign} not owned"
           [ "$foreign" -eq 0 ]
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     needs: generate-matrix
-    if: github.ref == 'refs/heads/master' && needs.generate-matrix.outputs.count != '0'
+    if: github.ref == 'refs/heads/master' && needs.generate-matrix.outputs.stage1_count != '0'
+    permissions:
+      contents: read
+      packages: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
@@ -212,25 +139,68 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Restore Rust crate cache
+        if: matrix.cache == 'rust'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cache/cargo
+          key: cargo-${{ matrix.name }}-${{ hashFiles(format('{0}/PKGBUILD', matrix.name)) }}
+          restore-keys: |
+            cargo-${{ matrix.name }}-
+
+      - name: Restore Go module cache
+        if: matrix.cache == 'go'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cache/gomod
+          key: gomod-${{ matrix.name }}-${{ hashFiles(format('{0}/PKGBUILD', matrix.name)) }}
+          restore-keys: |
+            gomod-${{ matrix.name }}-
+
+      # Pull the pre-upgraded GHCR builder image (or fall back to archlinux:base-devel),
+      # immediately logging out so no credentials exist when build code runs.
+      - name: Resolve builder image
+        id: img
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          image=$(resolve_image aur-builder archlinux:base-devel)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
       - name: Build package
         env:
           PKG: ${{ matrix.name }}
-          # Standard GitHub runners have 4 vCPUs and makepkg defaults to
-          # serial builds; this also applies to dependencies built by paru.
-          MAKEFLAGS: "-j4"
-          # The container's makepkg.conf leaves PACKAGER commented out, which
-          # would record every package as "Unknown Packager".
+          CACHE_TYPE: ${{ matrix.cache }}
+          IMAGE: ${{ steps.img.outputs.image }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/zhui-arch
           PACKAGER: "RiverOnVenus <aur@zhui.dev>"
-        # Only the package directory and the script are mounted: no checkout,
-        # no token and no Docker socket reach the build.
+        # Only the package directory, build script, and scratch dirs are mounted:
+        # no checkout, no token, and no Docker socket reach the build.
         run: |
-          mkdir out
-          docker run --rm \
-            -e MAKEFLAGS -e PACKAGER \
-            -v "$PWD/$PKG:/src:ro" \
-            -v "$PWD/.github/scripts/build-package.sh:/build-package.sh:ro" \
-            -v "$PWD/out:/out" \
-            archlinux:base-devel bash /build-package.sh /src /out
+          set -euo pipefail
+          mkdir -p out "$RUNNER_TEMP/work"
+          docker_args=(
+            --rm
+            -e PACKAGER
+            -e REPO_URL
+            -e "HOST_UID=$(id -u)"
+            -e "HOST_GID=$(id -g)"
+            -v "$PWD/$PKG:/src:ro"
+            -v "$PWD/.github/scripts/build-package.sh:/build-package.sh:ro"
+            -v "$PWD/out:/out"
+            -v "$RUNNER_TEMP/work:/work"
+          )
+          if [ "$CACHE_TYPE" = "rust" ]; then
+            mkdir -p "$RUNNER_TEMP/cache/cargo"
+            docker_args+=(-v "$RUNNER_TEMP/cache/cargo:/cache/cargo")
+          elif [ "$CACHE_TYPE" = "go" ]; then
+            mkdir -p "$RUNNER_TEMP/cache/gomod"
+            docker_args+=(-v "$RUNNER_TEMP/cache/gomod:/cache/gomod")
+          fi
+
+          docker run "${docker_args[@]}" "$IMAGE" bash /build-package.sh /src /out
 
           # Build code runs as root in the container and could leave a symlink
           # to a runner file here; the artifact upload would follow it.
@@ -238,12 +208,13 @@ jobs:
 
           # Artifact names cannot contain ':', which an epoch puts in the file
           # name. Release assets get the same name.
+          shopt -s nullglob
           for f in out/*; do
             name=$(basename "$f")
             safe=$(sed -e 's/[^A-Za-z0-9._-]/_/g' <<< "$name")
             [ "$name" = "$safe" ] || mv "$f" "out/$safe"
           done
-          ls -l out
+          ls -lh out
 
       - uses: actions/upload-artifact@v7
         with:
@@ -252,95 +223,232 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # Builds packages that depend on another package in the same run (e.g.
+  # herdr-core-bin -> herdr-app-bin) in topological order, exposing freshly
+  # built packages via a local [ci-local] pacman repository.
+  build-dependent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs: [generate-matrix, build]
+    if: always() && !cancelled() && github.ref == 'refs/heads/master' &&
+      needs.generate-matrix.result == 'success' &&
+      needs.generate-matrix.outputs.stage2_count != '0'
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      built_packages: ${{ steps.build-all.outputs.built_packages }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: local-repo
+
+      - name: Resolve builder image
+        id: img
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          image=$(resolve_image aur-builder archlinux:base-devel)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Build dependent packages in topological order
+        id: build-all
+        env:
+          STAGE2_PACKAGES: ${{ needs.generate-matrix.outputs.stage2_packages }}
+          IMAGE: ${{ steps.img.outputs.image }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/zhui-arch
+          PACKAGER: "RiverOnVenus <aur@zhui.dev>"
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p local-repo stage2-out
+
+          refresh_local_db() {
+            local pkgs=(local-repo/*.pkg.tar.zst)
+            if [ ${#pkgs[@]} -gt 0 ]; then
+              docker run --rm --network=none \
+                -v "$PWD/local-repo:/local-repo" \
+                "$IMAGE" bash -c 'cd /local-repo && rm -f ci-local.db* ci-local.files* && repo-add ci-local.db.tar.gz *.pkg.tar.zst'
+            fi
+          }
+
+          refresh_local_db
+
+          read -r -a pkgs <<< "$STAGE2_PACKAGES"
+          built=()
+          failed=()
+
+          for pkg in "${pkgs[@]}"; do
+            echo "::group::Stage 2 build: $pkg"
+            rm -rf out "$RUNNER_TEMP/work"
+            mkdir -p out "$RUNNER_TEMP/work"
+            if docker run --rm \
+              -e PACKAGER \
+              -e REPO_URL \
+              -e "HOST_UID=$(id -u)" \
+              -e "HOST_GID=$(id -g)" \
+              -v "$PWD/$pkg:/src:ro" \
+              -v "$PWD/.github/scripts/build-package.sh:/build-package.sh:ro" \
+              -v "$PWD/out:/out" \
+              -v "$PWD/local-repo:/local-repo:ro" \
+              -v "$RUNNER_TEMP/work:/work" \
+              "$IMAGE" bash /build-package.sh /src /out /local-repo; then
+              find out -mindepth 1 ! -type f -print -delete
+              for f in out/*.pkg.tar.zst; do
+                name=$(basename "$f")
+                safe=$(sed -e 's/[^A-Za-z0-9._-]/_/g' <<< "$name")
+                [ "$name" = "$safe" ] || mv "$f" "out/$safe"
+                cp "out/$safe" "stage2-out/$safe"
+                cp "out/$safe" "local-repo/$safe"
+              done
+              refresh_local_db
+              built+=("$pkg")
+            else
+              echo "::error::stage 2 build failed for $pkg"
+              failed+=("$pkg")
+            fi
+            echo "::endgroup::"
+          done
+
+          echo "built_packages=${built[*]}" >> "$GITHUB_OUTPUT"
+          echo "failed_count=${#failed[@]}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.build-all.outputs.built_packages != ''
+        with:
+          name: pkg-stage2
+          path: stage2-out/*.pkg.tar.zst
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Fail if any dependent package failed
+        if: steps.build-all.outputs.failed_count != '0'
+        run: exit 1
+
+  # Single-VM batched AUR push: generates all .SRCINFO files in one offline
+  # container before installing the SSH key, then pushes all built packages
+  # over a single multiplexed SSH connection.
   push-aur:
     runs-on: ubuntu-latest
-    needs: [generate-matrix, preflight, build]
-    # Runs on its own VM, away from build code. Builds may fail individually, so
-    # each package checks its own result below.
+    timeout-minutes: 15
+    needs: [generate-matrix, preflight, build, build-dependent]
     if: always() && !cancelled() && github.ref == 'refs/heads/master' &&
       needs.generate-matrix.outputs.aur_count != '0' &&
       needs.preflight.result == 'success'
     permissions:
       actions: read
       contents: read
-    strategy:
-      fail-fast: false
-      # The AUR closes SSH connections when too many arrive at once.
-      max-parallel: 4
-      matrix: ${{ fromJson(needs.generate-matrix.outputs.aur_matrix) }}
-
+      packages: read
     steps:
       - uses: actions/checkout@v7
         with:
-          # The commit message comes from this package's history.
+          # The commit message comes from each package's history.
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check build result
+      - name: Resolve built AUR packages
         id: built
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PKG: ${{ matrix.name }}
+          AUR_PACKAGES: ${{ needs.generate-matrix.outputs.aur_packages }}
+          STAGE2_BUILT: ${{ needs.build-dependent.outputs.built_packages }}
         run: |
-          total=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=pkg-$PKG" --jq '.total_count')
-          if [ "$total" -gt 0 ]; then
-            echo "ok=1" >> "$GITHUB_OUTPUT"
-          else
-            echo "$PKG did not build, not pushing it"
+          set -euo pipefail
+          source .github/scripts/lib.sh
+
+          artifacts=$(retry 3 5 gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[].name')
+
+          read -r -a candidates <<< "$AUR_PACKAGES"
+          s2=()
+          if [ -n "${STAGE2_BUILT:-}" ]; then
+            read -r -a s2 <<< "$STAGE2_BUILT"
           fi
+          ready=()
+          for pkg in "${candidates[@]}"; do
+            if grep -qxF "pkg-$pkg" <<< "$artifacts" ||
+              { [ ${#s2[@]} -gt 0 ] && printf '%s\n' "${s2[@]}" | grep -qxF "$pkg"; }; then
+              ready+=("$pkg")
+            else
+              echo "$pkg did not build, not pushing it"
+            fi
+          done
+
+          echo "count=${#ready[@]}" >> "$GITHUB_OUTPUT"
+          echo "packages=${ready[*]}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve builder image
+        id: img
+        if: steps.built.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          image=$(resolve_image aur-builder archlinux:base-devel)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
 
       # Taken from the committed PKGBUILD without running pkgver(), so a VCS
-      # package only reaches the AUR when its packaging changes. This sources
-      # the PKGBUILD, so it has to stay ahead of the SSH key.
-      - name: Generate .SRCINFO
-        if: steps.built.outputs.ok == '1'
+      # package only reaches the AUR when its packaging changes. Runs offline
+      # in a single container ahead of the SSH key.
+      - name: Generate .SRCINFO files
+        if: steps.built.outputs.count != '0'
         env:
-          PKG: ${{ matrix.name }}
+          PACKAGES: ${{ steps.built.outputs.packages }}
+          IMAGE: ${{ steps.img.outputs.image }}
         run: |
-          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "$PWD/$PKG:/pkg" -w /pkg archlinux:base-devel \
-            sh -c 'makepkg --printsrcinfo > .SRCINFO'
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/srcinfo"
+          read -r -a pkgs <<< "$PACKAGES"
+          docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/repo:ro" \
+            -v "$RUNNER_TEMP/srcinfo:/out" \
+            "$IMAGE" bash -euo pipefail -c '
+              for pkg in "$@"; do
+                mkdir -p "/out/$pkg"
+                (cd "/repo/$pkg" && makepkg --printsrcinfo > "/out/$pkg/.SRCINFO")
+              done
+            ' _ "${pkgs[@]}"
 
       - name: Install SSH key
-        if: steps.built.outputs.ok == '1'
+        if: steps.built.outputs.count != '0'
         # Pinned to v2 as of 2026-10; bump deliberately.
         uses: shimataro/ssh-key-action@87a8f067114a8ce263df83e9ed5c849953548bc3
         with:
           key: ${{ secrets.SSH_KEY }}
           known_hosts: ${{ secrets.KNOWN_HOSTS }}
 
-      - name: Clone AUR and update
-        if: steps.built.outputs.ok == '1'
+      - name: Push packages to AUR
+        if: steps.built.outputs.count != '0'
         env:
-          PKG: ${{ matrix.name }}
+          PACKAGES: ${{ steps.built.outputs.packages }}
         run: |
-          message="$(git log -n1 --pretty='%B' "$PKG")"
-          git clone "ssh://aur@aur.archlinux.org/$PKG.git" ../aur
-          shopt -s dotglob
-          shopt -s extglob
-          rm ../aur/!(.git|.|..) || true
-          cp -r "$PKG"/* ../aur
-          # Version-check metadata stays in the repository, not in the AUR.
-          rm -f ../aur/.nvchecker.toml
-          cd ../aur
-          git config user.name "GitHub Action"
-          git config user.email "action@github.com"
-          git add -A
-          git diff-index @ --exit-code --quiet || ( git commit -m "Update from GitHub Actions: $message
-
-          https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" && echo "::notice::pushed $PKG to the AUR" )
-          git push
+          set -euo pipefail
+          read -r -a pkgs <<< "$PACKAGES"
+          .github/scripts/push-aur.sh "$RUNNER_TEMP/srcinfo" "${pkgs[@]}"
 
   publish-repo:
     runs-on: ubuntu-latest
-    needs: [generate-matrix, build]
-    # Run even when some or all builds failed, and when nothing was built at
-    # all, so deletions and whitelist changes are still reconciled.
+    timeout-minutes: 15
+    needs: [generate-matrix, build, build-dependent]
+    # Run when packages were built or deletions may need reconciling; skip
+    # completely on pure docs / .nvchecker.toml / workflow commits.
     if: always() && !cancelled() && github.ref == 'refs/heads/master' &&
-      needs.generate-matrix.result == 'success'
-    container: archlinux:base-devel
+      needs.generate-matrix.result == 'success' &&
+      (needs.generate-matrix.outputs.count != '0' || needs.generate-matrix.outputs.has_deletions == 'true')
     permissions:
       contents: write
+      packages: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -352,86 +460,73 @@ jobs:
         with:
           pattern: pkg-*
           merge-multiple: true
-          path: new
+          path: work/new
 
-      - name: Install tools
-        run: pacman -Syu --noconfirm --needed github-cli jq
-
-      - name: Fetch database
+      - name: Fetch existing database
         id: fetch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          set -o pipefail
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          mkdir -p work/new
+
           if gh release view zhui-arch >/dev/null 2>&1; then
             echo "exists=1" >> "$GITHUB_OUTPUT"
-            gh release download zhui-arch -p 'zhui-arch.db' -p 'zhui-arch.files' -D . --clobber >/dev/null 2>&1 || true
-            [ -f zhui-arch.db ] && mv -f zhui-arch.db zhui-arch.db.tar.gz
-            [ -f zhui-arch.files ] && mv -f zhui-arch.files zhui-arch.files.tar.gz
+            retry 3 5 gh release download zhui-arch \
+              -p 'zhui-arch.db' -p 'zhui-arch.files' -D work --clobber
+            [ -f work/zhui-arch.db ] && mv -f work/zhui-arch.db work/zhui-arch.db.tar.gz
+            [ -f work/zhui-arch.files ] && mv -f work/zhui-arch.files work/zhui-arch.files.tar.gz
 
             # An incomplete database would replace the release one, and the
             # prune step would delete every asset it does not list.
-            if [ ! -f zhui-arch.db.tar.gz ] || [ ! -f zhui-arch.files.tar.gz ]; then
+            if [ ! -f work/zhui-arch.db.tar.gz ] || [ ! -f work/zhui-arch.files.tar.gz ]; then
               echo "::error::could not download the existing database"
               exit 1
             fi
-            if ! bsdtar -tf zhui-arch.db.tar.gz >/dev/null 2>&1 ||
-              ! bsdtar -tf zhui-arch.files.tar.gz >/dev/null 2>&1; then
+            if ! tar -tf work/zhui-arch.db.tar.gz >/dev/null 2>&1 ||
+              ! tar -tf work/zhui-arch.files.tar.gz >/dev/null 2>&1; then
               echo "::error::downloaded database is not a valid archive"
               exit 1
             fi
-            if ! bsdtar -xOf zhui-arch.db.tar.gz --include='*/desc' |
-              awk '/^%NAME%$/{ found = 1 } END { exit !found }'; then
-              echo "::error::downloaded database has no package entries"
-              exit 1
-            fi
+            python3 - <<'PY'
+          import sys, tarfile
+          with tarfile.open("work/zhui-arch.db.tar.gz", "r:*") as tf:
+              found = any(
+                  m.name.endswith("/desc") and b"%NAME%" in (tf.extractfile(m).read() if tf.extractfile(m) else b"")
+                  for m in tf.getmembers()
+              )
+          if not found:
+              print("::error::downloaded database has no package entries", file=sys.stderr)
+              sys.exit(1)
+          PY
           else
             echo "exists=0" >> "$GITHUB_OUTPUT"
           fi
 
-      # No token in this step: it sources every PKGBUILD.
+      - name: Resolve builder image
+        id: img
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          image=$(resolve_image aur-builder archlinux:base-devel)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      # No token and no network in this step: it sources every PKGBUILD.
       - name: Reconcile database
         id: reconcile
+        env:
+          IMAGE: ${{ steps.img.outputs.image }}
         run: |
-          set -o pipefail
-          shopt -s nullglob
-          packages=(new/*.pkg.tar.zst)
-          changed=0
-
-          if [ -f zhui-arch.db.tar.gz ]; then
-            declare -A current=()
-            parsed=1
-            while IFS= read -r -d '' pkgbuild; do
-              names="$(bash -c 'source "$1" >/dev/null 2>&1; printf "%s\n" "${pkgname[@]}"' _ "$pkgbuild")"
-              if [ -z "$names" ]; then
-                echo "warning: could not read pkgname from $pkgbuild, skipping stale entry cleanup"
-                parsed=0
-                break
-              fi
-              while IFS= read -r name; do
-                [ -n "$name" ] && current["$name"]=1
-              done <<< "$names"
-            done < <(find . -mindepth 2 -maxdepth 2 -name PKGBUILD -print0)
-
-            if [ "$parsed" -eq 1 ]; then
-              while IFS= read -r name; do
-                [ -n "$name" ] || continue
-                if [ -z "${current[$name]:-}" ]; then
-                  echo "removing stale entry: $name"
-                  repo-remove zhui-arch.db.tar.gz "$name" || true
-                  changed=1
-                fi
-              done < <(bsdtar -xOf zhui-arch.db.tar.gz --include='*/desc' | awk '/^%NAME%$/{getline; print}')
-            fi
-          fi
-
-          if [ ${#packages[@]} -gt 0 ]; then
-            repo-add zhui-arch.db.tar.gz "${packages[@]}"
-            changed=1
-          fi
-
-          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          docker run --rm --network=none \
+            -v "$PWD:/repo:ro" \
+            -v "$PWD/work:/work" \
+            "$IMAGE" bash /repo/.github/scripts/reconcile-repo.sh /repo /work
+          echo "changed=$(cat work/changed)" >> "$GITHUB_OUTPUT"
 
       - name: Publish release
         if: steps.reconcile.outputs.changed == '1'
@@ -439,39 +534,91 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          set -o pipefail
+          set -euo pipefail
+          source .github/scripts/lib.sh
           shopt -s nullglob
-          packages=(new/*.pkg.tar.zst)
+          packages=(work/new/*.pkg.tar.zst)
 
           if [ "${{ steps.fetch.outputs.exists }}" -eq 0 ]; then
-            gh release create zhui-arch \
+            retry 3 5 gh release create zhui-arch \
               --title "zhui-arch package repository" \
               --notes "Personal pacman repository.
 
           Server: ${{ github.server_url }}/${{ github.repository }}/releases/download/zhui-arch"
           fi
 
-          # Upload packages first, the database last, so clients never see a
-          # database entry whose package is not downloadable yet.
+          # Upload packages first (up to 4 in parallel with retry), the database
+          # last, so clients never see a database entry whose package is missing.
           if [ ${#packages[@]} -gt 0 ]; then
-            gh release upload zhui-arch --clobber "${packages[@]}"
+            printf '%s\0' "${packages[@]}" | xargs -0 -n 1 -P 4 -I {} bash -euo pipefail -c '
+              source .github/scripts/lib.sh
+              retry 3 5 gh release upload zhui-arch --clobber "$1"
+            ' _ {}
           fi
-          gh release upload zhui-arch --clobber ./zhui-arch.db ./zhui-arch.files
+          retry 3 5 gh release upload zhui-arch --clobber work/zhui-arch.db work/zhui-arch.files
 
-          if ! bsdtar -xOf zhui-arch.db.tar.gz --include='*/desc' |
-            awk '/^%FILENAME%$/{getline; print}' | sort > /tmp/keep; then
-            echo "refusing to prune: could not read the database" >&2
-            exit 1
-          fi
-          if [ ! -s /tmp/keep ]; then
-            echo "refusing to prune: database has no entries" >&2
-            exit 1
-          fi
-          printf 'zhui-arch.db\nzhui-arch.files\n' >> /tmp/keep
-          sort -o /tmp/keep /tmp/keep
-          gh release view zhui-arch --json assets --jq '.assets[].name' | while read -r asset; do
-            if ! grep -qxF "$asset" /tmp/keep; then
-              echo "deleting stale asset: $asset"
-              gh release delete-asset zhui-arch "$asset" --yes
+          # Extract every active filename from the updated DB before pruning.
+          python3 - <<'PY' > /tmp/keep
+          import sys, tarfile
+          names = set()
+          with tarfile.open("work/zhui-arch.db.tar.gz", "r:*") as tf:
+              for m in tf.getmembers():
+                  if not m.name.endswith("/desc"):
+                      continue
+                  fh = tf.extractfile(m)
+                  if fh is None:
+                      continue
+                  lines = fh.read().decode("utf-8", "replace").splitlines()
+                  for i, l in enumerate(lines):
+                      if l.strip() == "%FILENAME%" and i + 1 < len(lines):
+                          fn = lines[i + 1].strip()
+                          if fn:
+                              names.add(fn)
+          if not names:
+              print("refusing to prune: database has no entries", file=sys.stderr)
+              sys.exit(1)
+          names.update({"zhui-arch.db", "zhui-arch.files"})
+          for n in sorted(names):
+              print(n)
+          PY
+
+          # Use paginated REST API so >100 release assets never truncate.
+          release_id=$(retry 3 5 gh api "repos/$GH_REPO/releases/tags/zhui-arch" --jq '.id')
+          mapfile -t remote_assets < <(retry 3 5 gh api --paginate \
+            "repos/$GH_REPO/releases/$release_id/assets?per_page=100" \
+            --jq '.[] | "\(.id)\t\(.name)"')
+
+          pruned=()
+          for entry in "${remote_assets[@]}"; do
+            asset_id=${entry%%$'\t'*}
+            asset_name=${entry#*$'\t'}
+            if ! grep -qxF "$asset_name" /tmp/keep; then
+              echo "deleting stale asset: $asset_name"
+              retry 3 5 gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset_id"
+              pruned+=("$asset_name")
             fi
           done
+
+          {
+            echo "## zhui-arch Repository Publish Summary"
+            echo
+            echo "- **Packages published:** $(wc -l < work/added.txt)"
+            echo "- **Stale DB entries removed:** $(wc -l < work/removed.txt)"
+            echo "- **Stale release assets pruned:** ${#pruned[@]}"
+            echo
+            if [ -s work/added.txt ]; then
+              echo "### Published"
+              sed 's/^/- `/' work/added.txt | sed 's/$/`/'
+              echo
+            fi
+            if [ -s work/removed.txt ]; then
+              echo "### Removed from DB"
+              sed 's/^/- `/' work/removed.txt | sed 's/$/`/'
+              echo
+            fi
+            if [ ${#pruned[@]} -gt 0 ]; then
+              echo "### Pruned release assets"
+              printf -- '- `%s`\n' "${pruned[@]}"
+              echo
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
