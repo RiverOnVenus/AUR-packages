@@ -2,9 +2,9 @@
 # Contributor: RiverOnVenus <aur@zhui.dev>
 
 pkgname=wowtype
-pkgver=0.7.16
+pkgver=0.7.18
 pkgrel=1
-_dataver=2026.11.11.8
+_dataver=2026.12.04.8
 _datafile="wowtype-data-rime-ice-$_dataver.tar.gz"
 pkgdesc='WeType-style pinyin input method for fcitx5, with a Rust engine'
 arch=('x86_64')
@@ -32,12 +32,10 @@ source=(
 )
 # The data archive is flat and versioned separately from the application.
 noextract=("$_datafile")
-sha256sums=(
-  'SKIP'
-  'b85d7c67de796d5f2d8dfacd75cea6e2d6d53c3352aa2e990b9aaa4a71055640'
-  '28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5'
-  'e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96'
-)
+sha256sums=('f6e8e5ca2e4608ed1063ce7a69440d033e56d7e68e055b04072d3f8c507aa547'
+            '9339e79d2192d85720e66c17ad24f10f46b7cdf9e743b3a28014f1eb5144a780'
+            '28a9529c7d0bb4dc51f4bf5c116a3d16ef247a052f7591466768ddf563fd1cf5'
+            'e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96')
 
 prepare() {
   cd "$srcdir/$pkgname"
