@@ -48,8 +48,11 @@ jobs:
           source_label="org.opencontainers.image.source=https://github.com/${REPO}"
 
           echo "::group::Build aur-builder"
-          docker build \
+          docker buildx build \
             --pull \
+            --load \
+            --provenance=false \
+            --sbom=false \
             --target builder \
             --label "$source_label" \
             -t "$builder_img" \
@@ -58,7 +61,10 @@ jobs:
           echo "::endgroup::"
 
           echo "::group::Build aur-tools"
-          docker build \
+          docker buildx build \
+            --load \
+            --provenance=false \
+            --sbom=false \
             --target tools \
             --label "$source_label" \
             -t "$tools_img" \
