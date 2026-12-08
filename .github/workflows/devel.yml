@@ -1,62 +1,91 @@
 name: "Refresh devel packages"
 
-# Rebuilds VCS packages so their pkgver() picks up new upstream commits.
-# The main workflow only builds directories touched by a push, which would
-# otherwise leave these packages frozen at their last build.
+# Checks VCS packages against upstream in parallel via `git ls-remote` and
+# dispatches builds ONLY for packages that actually have new upstream commits
+# (or are missing from zhui-arch.db), avoiding unnecessary rebuilds of unchanged
+# packages every day.
 on:
   schedule:
     # 12:17 UTC is 20:17 in UTC+8, so the refresh lands in the evening.
     # Off the top of the hour, where GitHub delays scheduled runs the most.
     - cron: "17 12 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild all devel packages even if upstream is unchanged"
+        type: boolean
+        default: false
 
 permissions:
   actions: write
   contents: read
 
+concurrency:
+  group: devel-refresh
+  cancel-in-progress: false
+
 jobs:
   dispatch:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Dispatch builds for pkgver() packages
+        with:
+          # The check step sources VCS PKGBUILDs to read their source arrays.
+          persist-credentials: false
+
+      - name: Restore multi-source VCS state cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/devel-state
+          key: devel-refs-${{ github.run_id }}
+          restore-keys: |
+            devel-refs-
+
+      - name: Download current zhui-arch.db
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/zhui-arch
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/devel-state"
+          if curl -fsSL --retry 3 --retry-delay 5 \
+            "$REPO_URL/zhui-arch.db" -o "$RUNNER_TEMP/zhui-arch.db.tmp"; then
+            mv -f "$RUNNER_TEMP/zhui-arch.db.tmp" "$RUNNER_TEMP/zhui-arch.db"
+          else
+            rm -f "$RUNNER_TEMP/zhui-arch.db.tmp" "$RUNNER_TEMP/zhui-arch.db"
+            echo "zhui-arch.db unavailable; will rebuild all VCS packages"
+          fi
+
+      # No GH_TOKEN in this step: check-devel.py sources VCS PKGBUILDs.
+      - name: Detect changed VCS packages
+        id: detect
+        env:
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+          args=(
+            --state-in "$RUNNER_TEMP/devel-state/refs.json"
+            --state-out "$RUNNER_TEMP/devel-state/refs.json"
+          )
+          if [ -f "$RUNNER_TEMP/zhui-arch.db" ]; then
+            args+=(--db "$RUNNER_TEMP/zhui-arch.db")
+          fi
+          if [ "$FORCE" = "true" ]; then
+            args+=(--force)
+          fi
+          python3 .github/scripts/check-devel.py "${args[@]}"
+
+      - name: Dispatch builds for changed VCS packages
+        if: steps.detect.outputs.count != '0'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          PACKAGES: ${{ steps.detect.outputs.packages }}
         run: |
-          # -bin packages with pkgver() parse the version out of a downloaded
-          # artifact; rebuilding them every run only re-downloads it.
-          mapfile -t devel < <(
-            for pkgbuild in */PKGBUILD; do
-              dir=${pkgbuild%/PKGBUILD}
-              [ -f "$pkgbuild" ] || continue
-              grep -q 'pkgver()' "$pkgbuild" || continue
-              case "$dir" in *-bin) continue ;; esac
-              echo "$dir"
-            done | sort
-          )
+          set -euo pipefail
+          source .github/scripts/lib.sh
 
-          if [ ${#devel[@]} -eq 0 ]; then
-            echo "no devel packages found"
-            exit 0
-          fi
-
-          echo "dispatching ${#devel[@]} packages:"
-          printf '  %s\n' "${devel[@]}"
-
+          echo "Dispatching ${PACKAGES}"
           # aur=false: the AUR copy comes from the committed PKGBUILD without
           # running pkgver(), so a refresh has nothing new to push there.
-          #
-          # The Actions API intermittently returns 500; retry instead of
-          # failing the refresh.
-          for attempt in 1 2 3 4 5; do
-            if gh workflow run push_aur.yml -f packages="${devel[*]}" -f aur=false; then
-              echo "dispatch accepted on attempt $attempt"
-              exit 0
-            fi
-            echo "dispatch attempt $attempt failed"
-            sleep $((attempt * 15))
-          done
-
-          echo "could not dispatch after 5 attempts" >&2
-          exit 1
+          retry 5 15 gh workflow run push_aur.yml -f packages="$PACKAGES" -f aur=false

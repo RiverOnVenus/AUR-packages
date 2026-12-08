@@ -12,6 +12,7 @@ on:
 permissions:
   contents: read
   issues: write
+  packages: read
 
 concurrency:
   group: versions
@@ -20,27 +21,25 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
         with:
           # The check step sources every PKGBUILD.
           persist-credentials: false
 
-      - name: Install tools
-        run: pacman -Syu --noconfirm --needed nvchecker devtools git github-cli jq
-
       - name: Collect packages
         id: collect
         run: |
-          set -o pipefail
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          mkdir -p "$RUNNER_TEMP/versions"
+
           configured=()
           missing=()
           for pkgbuild in */PKGBUILD; do
             pkg=${pkgbuild%/PKGBUILD}
-            # devel.yml refreshes non-bin packages that define pkgver().
-            # Everything else, including -bin packages with pkgver(), needs a check.
-            if grep -q 'pkgver()' "$pkgbuild" && [[ $pkg != *-bin ]]; then
+            if is_vcs_pkg "$pkg"; then
               continue
             fi
             if [ -f "$pkg/.nvchecker.toml" ]; then
@@ -50,10 +49,9 @@ jobs:
             fi
           done
 
-          printf '%s\n' "${configured[@]}" > /tmp/configured.txt
-          printf '%s\n' "${missing[@]}" > /tmp/missing.txt
-          sed -e 's/#.*//' -e 's/[[:space:]]*$//' rolling-packages.txt |
-            grep -v '^$' > /tmp/rolling.txt || true
+          printf '%s\n' "${configured[@]}" > "$RUNNER_TEMP/versions/configured.txt"
+          printf '%s\n' "${missing[@]}" > "$RUNNER_TEMP/versions/missing.txt"
+          parse_list < rolling-packages.txt > "$RUNNER_TEMP/versions/rolling.txt"
           echo "configured=${#configured[@]}" >> "$GITHUB_OUTPUT"
           echo "missing=${#missing[@]}" >> "$GITHUB_OUTPUT"
           echo "non-VCS: $(( ${#configured[@]} + ${#missing[@]} )), configured: ${#configured[@]}, missing: ${#missing[@]}"
@@ -63,14 +61,42 @@ jobs:
             exit 1
           fi
 
-      # No token in this step: pkgctl sources every PKGBUILD.
+      - name: Resolve tools image
+        id: img
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          image=$(resolve_image aur-tools archlinux:base-devel)
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      # No token in this step: pkgctl sources every PKGBUILD inside an isolated container.
       - name: Check versions
         id: check
+        env:
+          IMAGE: ${{ steps.img.outputs.image }}
         run: |
-          set -o pipefail
-          mapfile -t configured < /tmp/configured.txt
+          set -euo pipefail
           rc=0
-          pkgctl version check --json "${configured[@]}" > /tmp/updates.json 2>/tmp/check.err || rc=$?
+          docker run --rm \
+            -e HOME=/tmp \
+            -e XDG_CACHE_HOME=/tmp/cache \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
+            -v "$PWD:/repo:ro" \
+            -v "$RUNNER_TEMP/versions:/out" \
+            -w /repo \
+            "$IMAGE" bash -euo pipefail -c '
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /out 2>/dev/null || true'\'' EXIT
+              if ! command -v pkgctl >/dev/null 2>&1 || ! command -v nvchecker >/dev/null 2>&1; then
+                sed -i "s/^#\?ParallelDownloads.*/ParallelDownloads = 10/" /etc/pacman.conf
+                pacman -Syu --noconfirm --needed nvchecker devtools git
+              fi
+              mapfile -t configured < /out/configured.txt
+              pkgctl version check --json "${configured[@]}" > /out/updates.json 2>/out/check.err
+            ' || rc=$?
+
           case "$rc" in
             0) ;;
             *) echo "failed=1" >> "$GITHUB_OUTPUT" ;;
@@ -78,52 +104,55 @@ jobs:
 
           # Keep failures separate: pkgctl exits 0 in JSON mode even when an
           # individual package check failed.
-          if jq -e 'type == "array"' /tmp/updates.json >/dev/null 2>&1; then
-            jq '[.[] | select(.status == "failure")]' /tmp/updates.json > /tmp/failures.json
-            if jq -e 'length > 0' /tmp/failures.json >/dev/null 2>&1; then
+          if jq -e 'type == "array"' "$RUNNER_TEMP/versions/updates.json" >/dev/null 2>&1; then
+            jq '[.[] | select(.status == "failure")]' "$RUNNER_TEMP/versions/updates.json" \
+              > "$RUNNER_TEMP/versions/failures.json"
+            if jq -e 'length > 0' "$RUNNER_TEMP/versions/failures.json" >/dev/null 2>&1; then
               echo "failed=1" >> "$GITHUB_OUTPUT"
             fi
             jq '[.[] | select(.out_of_date == true and .status != "failure")]' \
-              /tmp/updates.json > /tmp/updates.filtered
-            mv /tmp/updates.filtered /tmp/updates.json
+              "$RUNNER_TEMP/versions/updates.json" > "$RUNNER_TEMP/versions/updates.filtered"
+            mv "$RUNNER_TEMP/versions/updates.filtered" "$RUNNER_TEMP/versions/updates.json"
           else
-            echo '[]' > /tmp/updates.json
+            rm -f "$RUNNER_TEMP/versions/updates.json"
+            echo '[]' > "$RUNNER_TEMP/versions/updates.json"
             printf '%s\n' '[{"pkgbase":"pkgctl","status":"failure","message":"pkgctl produced no valid JSON"}]' \
-              > /tmp/failures.json
+              > "$RUNNER_TEMP/versions/failures.json"
             echo "failed=1" >> "$GITHUB_OUTPUT"
           fi
-          if [ "$rc" -ne 0 ] && [ "$(jq 'length' /tmp/failures.json)" -eq 0 ]; then
+          if [ "$rc" -ne 0 ] && [ "$(jq 'length' "$RUNNER_TEMP/versions/failures.json")" -eq 0 ]; then
             jq -n --arg message "pkgctl exited with status $rc" \
               '[{pkgbase: "pkgctl", status: "failure", message: $message}]' \
-              > /tmp/failures.json
+              > "$RUNNER_TEMP/versions/failures.json"
           fi
 
           # A successful run still writes terminal control sequences to stderr.
-          sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' /tmp/check.err |
-            tr '\r' '\n' | grep -vE 'Checking:|^[[:space:]]*$' > /tmp/check.clean || true
+          sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$RUNNER_TEMP/versions/check.err" |
+            tr '\r' '\n' | grep -vE 'Checking:|^[[:space:]]*$' > "$RUNNER_TEMP/versions/check.clean" || true
 
           # Rolling packages are reported but do not keep the issue open.
-          rolling=$(jq -R -s 'split("\n") | map(select(length > 0))' /tmp/rolling.txt)
+          rolling=$(jq -R -s 'split("\n") | map(select(length > 0))' "$RUNNER_TEMP/versions/rolling.txt")
           jq --argjson rolling "$rolling" \
             '[.[] | select(.pkgbase as $p | ($rolling | index($p)) | not)]' \
-            /tmp/updates.json > /tmp/normal.json
+            "$RUNNER_TEMP/versions/updates.json" > "$RUNNER_TEMP/versions/normal.json"
           jq --argjson rolling "$rolling" \
             '[.[] | select(.pkgbase as $p | ($rolling | index($p)))]' \
-            /tmp/updates.json > /tmp/rolling-updates.json
+            "$RUNNER_TEMP/versions/updates.json" > "$RUNNER_TEMP/versions/rolling-updates.json"
 
       - name: Build report
         run: |
-          set -o pipefail
-          normal=$(jq 'length' /tmp/normal.json)
-          rolling=$(jq 'length' /tmp/rolling-updates.json)
-          failures=$(jq 'length' /tmp/failures.json)
+          set -euo pipefail
+          vdir="$RUNNER_TEMP/versions"
+          normal=$(jq 'length' "$vdir/normal.json")
+          rolling=$(jq 'length' "$vdir/rolling-updates.json")
+          failures=$(jq 'length' "$vdir/failures.json")
           {
             echo "## Outdated packages"
             echo
             if [ "$normal" -gt 0 ]; then
               echo "| Package | Local | Upstream |"
               echo "| --- | --- | --- |"
-              jq -r '.[] | "| \(.pkgbase) | \(.local_version) | \(.upstream_version) |"' /tmp/normal.json
+              jq -r '.[] | "| \(.pkgbase) | \(.local_version) | \(.upstream_version) |"' "$vdir/normal.json"
             else
               echo "All non-rolling packages are up to date."
             fi
@@ -135,7 +164,7 @@ jobs:
               echo
               echo "| Package | Local | Upstream |"
               echo "| --- | --- | --- |"
-              jq -r '.[] | "| \(.pkgbase) | \(.local_version) | \(.upstream_version) |"' /tmp/rolling-updates.json
+              jq -r '.[] | "| \(.pkgbase) | \(.local_version) | \(.upstream_version) |"' "$vdir/rolling-updates.json"
               echo
             fi
             if [ "$failures" -gt 0 ]; then
@@ -143,65 +172,69 @@ jobs:
               echo
               echo "| Package | Error |"
               echo "| --- | --- |"
-              jq -r '.[] | "| \(.pkgbase) | \(.message // "unknown error") |"' /tmp/failures.json
+              jq -r '.[] | "| \(.pkgbase) | \((.message // "unknown error") | gsub("[|\r\n]+"; " ")) |"' "$vdir/failures.json"
               echo
             fi
-            if [ -s /tmp/missing.txt ] && [ -n "$(grep -v '^$' /tmp/missing.txt)" ]; then
+            if [ -s "$vdir/missing.txt" ] && [ -n "$(grep -v '^$' "$vdir/missing.txt")" ]; then
               echo "## Missing version checks"
               echo
               echo "These non-VCS packages have no \`.nvchecker.toml\`:"
               echo
-              grep -v '^$' /tmp/missing.txt | sed 's/^/- /'
+              grep -v '^$' "$vdir/missing.txt" | sed 's/^/- /'
               echo
             fi
-            if [ -s /tmp/check.clean ]; then
+            if [ -s "$vdir/check.clean" ]; then
               echo "## Check errors"
               echo
               echo '```'
-              tail -30 /tmp/check.clean
+              tail -30 "$vdir/check.clean"
               echo '```'
             fi
             echo
             echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          } > /tmp/report.md
-          cat /tmp/report.md
+          } > "$vdir/report.md"
+          cat "$vdir/report.md"
+          cat "$vdir/report.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Open or update issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          set -o pipefail
-          number=$(gh issue list --state open --limit 100 --json number,title |
-            jq -r '.[] | select(.title == "Upstream package updates") | .number' | head -n 1)
-          outdated=$(jq 'length' /tmp/normal.json)
-          rolling=$(jq 'length' /tmp/rolling-updates.json)
-          failures=$(jq 'length' /tmp/failures.json)
-          missing=$(grep -cv '^$' /tmp/missing.txt || true)
+          set -euo pipefail
+          source .github/scripts/lib.sh
+          vdir="$RUNNER_TEMP/versions"
+
+          issues_json=$(retry 3 5 gh issue list --state open --limit 100 --json number,title)
+          number=$(jq -r '[.[] | select(.title == "Upstream package updates") | .number][0] // empty' <<< "$issues_json")
+          outdated=$(jq 'length' "$vdir/normal.json")
+          rolling=$(jq 'length' "$vdir/rolling-updates.json")
+          failures=$(jq 'length' "$vdir/failures.json")
+          missing=$(grep -cv '^$' "$vdir/missing.txt" || true)
 
           if [ "$outdated" -eq 0 ] && [ "$failures" -eq 0 ] && \
-            [ "$missing" -eq 0 ] && [ ! -s /tmp/check.clean ]; then
+            [ "$missing" -eq 0 ] && [ ! -s "$vdir/check.clean" ]; then
             if [ -n "$number" ]; then
               comment="All non-rolling packages are up to date."
               if [ "$rolling" -gt 0 ]; then
                 comment+=$'\n\nRolling packages:\n'
-                comment+=$(jq -r '.[] | "- \(.pkgbase) \(.local_version) -> \(.upstream_version)"' /tmp/rolling-updates.json)
+                comment+=$(jq -r '.[] | "- \(.pkgbase) \(.local_version) -> \(.upstream_version)"' "$vdir/rolling-updates.json")
               fi
-              gh issue close "$number" --comment "$comment"
+              retry 3 5 gh issue close "$number" --comment "$comment"
             fi
             exit 0
           fi
 
           if [ -n "$number" ]; then
-            gh issue edit "$number" --body-file /tmp/report.md
+            retry 3 5 gh issue edit "$number" --body-file "$vdir/report.md"
           else
-            gh issue create --title "Upstream package updates" --body-file /tmp/report.md
+            retry 3 5 gh issue create --title "Upstream package updates" --body-file "$vdir/report.md"
           fi
 
       - name: Fail when a package has no version check
         if: steps.collect.outputs.missing != '0'
         run: |
-          echo "::error::non-VCS packages without .nvchecker.toml: $(grep -v '^$' /tmp/missing.txt | tr '\n' ' ')"
+          echo "::error::non-VCS packages without .nvchecker.toml: $(grep -v '^$' "$RUNNER_TEMP/versions/missing.txt" | tr '\n' ' ')"
           exit 1
 
       - name: Fail when the version check errored
