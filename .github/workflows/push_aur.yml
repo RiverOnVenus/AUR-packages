@@ -79,10 +79,14 @@ jobs:
           mapfile -t listed < <(parse_list < aur-packages.txt)
 
           # list-repos prints one package base per line, with a leading space.
-          if ! retry 3 5 sh -c 'ssh -o BatchMode=yes -o ConnectTimeout=15 aur@aur.archlinux.org list-repos | awk "{print \$1}" | sort -u > /tmp/owned'; then
+          fetch_owned() {
+            ssh -o BatchMode=yes -o ConnectTimeout=15 aur@aur.archlinux.org list-repos > /tmp/owned.raw
+          }
+          if ! retry 3 5 fetch_owned; then
             echo "::error::could not read the AUR package list"
             exit 1
           fi
+          awk '{print $1}' /tmp/owned.raw | sort -u > /tmp/owned
 
           owned=0
           unowned=()
@@ -586,9 +590,13 @@ jobs:
 
           # Use paginated REST API so >100 release assets never truncate.
           release_id=$(retry 3 5 gh api "repos/$GH_REPO/releases/tags/zhui-arch" --jq '.id')
-          mapfile -t remote_assets < <(retry 3 5 gh api --paginate \
+          remote_assets_raw=$(retry 3 5 gh api --paginate \
             "repos/$GH_REPO/releases/$release_id/assets?per_page=100" \
             --jq '.[] | "\(.id)\t\(.name)"')
+          remote_assets=()
+          if [ -n "$remote_assets_raw" ]; then
+            mapfile -t remote_assets <<< "$remote_assets_raw"
+          fi
 
           pruned=()
           for entry in "${remote_assets[@]}"; do

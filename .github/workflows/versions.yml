@@ -205,8 +205,8 @@ jobs:
           source .github/scripts/lib.sh
           vdir="$RUNNER_TEMP/versions"
 
-          number=$(retry 3 5 gh issue list --state open --limit 100 --json number,title |
-            jq -r '.[] | select(.title == "Upstream package updates") | .number' | head -n 1)
+          issues_json=$(retry 3 5 gh issue list --state open --limit 100 --json number,title)
+          number=$(jq -r '[.[] | select(.title == "Upstream package updates") | .number][0] // empty' <<< "$issues_json")
           outdated=$(jq 'length' "$vdir/normal.json")
           rolling=$(jq 'length' "$vdir/rolling-updates.json")
           failures=$(jq 'length' "$vdir/failures.json")
