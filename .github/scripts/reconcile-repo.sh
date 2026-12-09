@@ -38,6 +38,7 @@ if [ -f zhui-arch.db.tar.gz ]; then
   parsed=1
   while IFS= read -r -d '' pkgbuild; do
     pkg_dir=$(dirname "$pkgbuild")
+    # shellcheck disable=SC2016
     names=$(env -i "PATH=$PATH" bash -c 'cd "$1" && source ./PKGBUILD >/dev/null 2>&1 && printf "%s\n" "${pkgname[@]}"' _ "$pkg_dir" || true)
     if [ -z "$names" ]; then
       echo "warning: could not read pkgname from $pkgbuild, skipping stale entry cleanup" >&2
