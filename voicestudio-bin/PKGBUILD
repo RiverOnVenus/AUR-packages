@@ -2,8 +2,8 @@
 # Contributor: RiverOnVenus <aur@zhui.dev>
 
 pkgname=voicestudio-bin
-pkgver=0.5.8
-pkgrel=2
+pkgver=0.6.0
+pkgrel=1
 pkgdesc='Local AI voice studio for cloning, dubbing, dictation and transcription'
 arch=('x86_64')
 url='https://voicestudio.sh/'
@@ -59,7 +59,7 @@ options=('!strip' '!debug')
 _deb="VoiceStudio-${pkgver}-linux-x64.deb"
 source=("${_deb}::https://github.com/debpalash/VoiceStudio/releases/download/v${pkgver}/${_deb}"
         'voicestudio.sh')
-sha256sums=('097c17b2c6f9ebb628a6a44f4db80855f16bb9426d51906da53729818eda83d5'
+sha256sums=('2ea82b0cb0b630b29b033e1bfc590e4e1934aff4249752e180533eacca0fc819'
             '258ca072efb1f3ff0717347bcc2898bba64cf2326c7ba62c1a364c08ddf05c67')
 
 prepare() {
