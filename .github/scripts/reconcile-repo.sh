@@ -19,7 +19,7 @@ repo_root=$1
 work_dir=$2
 
 restore_ownership() {
-  if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ -d "$work_dir" ]; then
+  if [ "$(id -u)" -eq 0 ] && [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ] && [ -d "$work_dir" ]; then
     chown -R "${HOST_UID}:${HOST_GID}" "$work_dir" 2>/dev/null || true
   fi
 }
@@ -37,7 +37,8 @@ if [ -f zhui-arch.db.tar.gz ]; then
   declare -A current=()
   parsed=1
   while IFS= read -r -d '' pkgbuild; do
-    names=$(bash -c 'source "$1" >/dev/null 2>&1; printf "%s\n" "${pkgname[@]}"' _ "$pkgbuild")
+    pkg_dir=$(dirname "$pkgbuild")
+    names=$(env -i "PATH=$PATH" bash -c 'cd "$1" && source ./PKGBUILD >/dev/null 2>&1 && printf "%s\n" "${pkgname[@]}"' _ "$pkg_dir" || true)
     if [ -z "$names" ]; then
       echo "warning: could not read pkgname from $pkgbuild, skipping stale entry cleanup" >&2
       parsed=0

@@ -68,15 +68,16 @@ retry_pacman() {
 install_paru() {
   echo "Enabling [archlinuxcn] temporarily to install paru for AUR dependencies"
   cat >> /etc/pacman.conf <<'EOF'
-
+# BEGIN CI ARCHLINUXCN
 [archlinuxcn]
 Server = https://repo.archlinuxcn.org/$arch
+# END CI ARCHLINUXCN
 EOF
   pacman-key --init
   retry_pacman -Sy --noconfirm archlinuxcn-keyring
   retry_pacman -S --noconfirm paru
   pacman -Rns --noconfirm archlinuxcn-keyring
-  sed -i '/^\[archlinuxcn\]$/,$d' /etc/pacman.conf
+  sed -i '/^# BEGIN CI ARCHLINUXCN$/,/^# END CI ARCHLINUXCN$/d' /etc/pacman.conf
   rm -f /var/lib/pacman/sync/archlinuxcn.db*
 }
 
@@ -234,7 +235,12 @@ for f in "${files[@]}"; do
   name=$(basename "$f")
   [ "${name%-*-*-*}" = "$pkgbase-debug" ] && continue
   pacman -Qip "$f"
-  pacman -Qlp "$f"
+  mapfile -t pkg_files < <(pacman -Qlp "$f")
+  echo "Package file count: ${#pkg_files[@]}"
+  printf '%s\n' "${pkg_files[@]:0:50}"
+  if [ "${#pkg_files[@]}" -gt 50 ]; then
+    echo "... ($(( ${#pkg_files[@]} - 50 )) more files omitted)"
+  fi
   cp "$f" "$out/"
   copied=$((copied + 1))
 done

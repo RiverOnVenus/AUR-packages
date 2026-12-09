@@ -24,7 +24,8 @@ import sys
 import tomllib
 from pathlib import Path
 
-PKGVER_FN_RE = re.compile(r"^[ \t]*pkgver[ \t]*\(\)", re.M)
+from ci_common import is_vcs_pkg
+
 MAINTAINER_RE = re.compile(r"^#\s*Maintainer:", re.M)
 
 
@@ -109,7 +110,7 @@ def main() -> int:
             errors.append(f"{pb}: {msg}")
 
         # Non-VCS packages must have a valid .nvchecker.toml.
-        is_vcs = bool(PKGVER_FN_RE.search(txt)) and not pkg.endswith("-bin")
+        is_vcs = is_vcs_pkg(pb.parent, txt)
         nvc = pb.parent / ".nvchecker.toml"
         if not is_vcs:
             if not nvc.is_file():
@@ -153,11 +154,12 @@ def main() -> int:
             emit("error", "shellcheck reported issues in .github/scripts/*.sh")
             errors.append("shellcheck failed")
 
-    # 5. Validate CI Python scripts without writing __pycache__ into the repo.
+    # 5. Validate CI Python scripts and tests without writing __pycache__ into the repo.
     import tempfile
 
+    py_files = sorted(Path(".github/scripts").glob("*.py")) + sorted(Path(".github/tests").glob("*.py"))
     with tempfile.TemporaryDirectory() as tmpdir:
-        for py in sorted(Path(".github/scripts").glob("*.py")):
+        for py in py_files:
             try:
                 py_compile.compile(
                     str(py),
@@ -168,7 +170,7 @@ def main() -> int:
                 emit("error", str(exc), str(py))
                 errors.append(f"{py}: {exc}")
 
-    # 6. Validate workflow YAML files if PyYAML is available.
+    # 6. Validate workflow YAML files (PyYAML + actionlint when available).
     try:
         import yaml  # type: ignore
     except ImportError:
@@ -180,6 +182,20 @@ def main() -> int:
             except Exception as exc:
                 emit("error", f"invalid YAML: {exc}", str(wf))
                 errors.append(f"{wf}: {exc}")
+    else:
+        msg = "PyYAML not installed; skipped workflow YAML syntax check"
+        emit("warning", msg)
+        warnings.append(msg)
+
+    if shutil.which("actionlint"):
+        r = subprocess.run(["actionlint"], capture_output=True, text=True)
+        if r.returncode != 0:
+            if r.stdout:
+                print(r.stdout)
+            if r.stderr:
+                print(r.stderr, file=sys.stderr)
+            emit("error", "actionlint reported issues in .github/workflows/*.yml")
+            errors.append("actionlint failed")
 
     print(
         f"Linted {len(pkgbuilds)} packages, {len(ci_scripts)} shell scripts: "

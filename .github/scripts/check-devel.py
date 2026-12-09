@@ -35,8 +35,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ci_common import is_vcs_pkg, load_db_entries
+
 VCS_NON_GIT_PREFIXES = ("svn+", "hg+", "bzr+", "fossil+")
-PKGVER_FN_RE = re.compile(r"^[ \t]*pkgver[ \t]*\(\)", re.M)
 # Matches trailing commit hashes in Arch VCS versions such as:
 #   r35.3b43056-1, 1.9.2.r3.gab3eb1e-1, 20261101.r12.g1234abc-1
 HASH_SUFFIX_RE = re.compile(r"(?:^|[._-])g?([0-9a-f]{7,40})(?:-\d+)?$", re.I)
@@ -51,12 +52,8 @@ class PublishedPkg:
 def find_vcs_packages() -> list[str]:
     pkgs: list[str] = []
     for pb in sorted(Path(".").glob("*/PKGBUILD")):
-        pkg = pb.parent.name
-        if pkg.endswith("-bin"):
-            continue
-        txt = pb.read_text(encoding="utf-8", errors="replace")
-        if PKGVER_FN_RE.search(txt):
-            pkgs.append(pkg)
+        if is_vcs_pkg(pb.parent):
+            pkgs.append(pb.parent.name)
     return pkgs
 
 
@@ -66,31 +63,12 @@ def load_published_packages(db_path: Path | None) -> dict[str, PublishedPkg]:
         return {}
     packages: dict[str, PublishedPkg] = {}
     try:
-        with tarfile.open(db_path, "r:*") as tf:
-            for member in tf.getmembers():
-                if not member.name.endswith("/desc"):
-                    continue
-                fh = tf.extractfile(member)
-                if fh is None:
-                    continue
-                text = fh.read().decode("utf-8", errors="replace")
-                name = ""
-                ver = ""
-                builddate = ""
-                section = ""
-                for raw in text.splitlines():
-                    line = raw.strip()
-                    if line.startswith("%") and line.endswith("%"):
-                        section = line
-                    elif line:
-                        if section == "%NAME%" and not name:
-                            name = line
-                        elif section == "%VERSION%" and not ver:
-                            ver = line
-                        elif section == "%BUILDDATE%" and not builddate:
-                            builddate = line
-                if name and ver:
-                    packages[name] = PublishedPkg(version=ver, builddate=builddate)
+        for entry in load_db_entries(db_path):
+            name = entry.get("NAME", [""])[0]
+            ver = entry.get("VERSION", [""])[0]
+            builddate = entry.get("BUILDDATE", [""])[0]
+            if name and ver:
+                packages[name] = PublishedPkg(version=ver, builddate=builddate)
     except (tarfile.TarError, EOFError, OSError) as exc:
         print(
             f"Warning: unreadable release database {db_path} ({exc}); "

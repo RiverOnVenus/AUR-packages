@@ -110,9 +110,9 @@ jobs:
               echo "::error::AUR RPC failed while checking unowned packages"
               exit 1
             fi
-            mapfile -t existing < <(jq -r '.results[].Name // empty' <<< "$rpc" | sort -u)
+            existing=$(jq -r '.results[].Name // empty' <<< "$rpc" | sort -u)
             for pkg in "${unowned[@]}"; do
-              if printf '%s\n' "${existing[@]}" | grep -qxF "$pkg"; then
+              if grep -qxF "$pkg" <<< "$existing"; then
                 echo "::error::$pkg exists on the AUR but is not maintained by this account"
                 foreign=$((foreign + 1))
               else
@@ -182,43 +182,7 @@ jobs:
           PACKAGER: "RiverOnVenus <aur@zhui.dev>"
         # Only the package directory, build script, and scratch dirs are mounted:
         # no checkout, no token, and no Docker socket reach the build.
-        run: |
-          set -euo pipefail
-          mkdir -p out "$RUNNER_TEMP/work"
-          docker_args=(
-            --rm
-            -e PACKAGER
-            -e REPO_URL
-            -e "HOST_UID=$(id -u)"
-            -e "HOST_GID=$(id -g)"
-            -v "$PWD/$PKG:/src:ro"
-            -v "$PWD/.github/scripts/build-package.sh:/build-package.sh:ro"
-            -v "$PWD/out:/out"
-            -v "$RUNNER_TEMP/work:/work"
-          )
-          if [ "$CACHE_TYPE" = "rust" ]; then
-            mkdir -p "$RUNNER_TEMP/cache/cargo"
-            docker_args+=(-v "$RUNNER_TEMP/cache/cargo:/cache/cargo")
-          elif [ "$CACHE_TYPE" = "go" ]; then
-            mkdir -p "$RUNNER_TEMP/cache/gomod"
-            docker_args+=(-v "$RUNNER_TEMP/cache/gomod:/cache/gomod")
-          fi
-
-          docker run "${docker_args[@]}" "$IMAGE" bash /build-package.sh /src /out
-
-          # Build code runs as root in the container and could leave a symlink
-          # to a runner file here; the artifact upload would follow it.
-          find out -mindepth 1 ! -type f -print -delete
-
-          # Artifact names cannot contain ':', which an epoch puts in the file
-          # name. Release assets get the same name.
-          shopt -s nullglob
-          for f in out/*; do
-            name=$(basename "$f")
-            safe=$(sed -e 's/[^A-Za-z0-9._-]/_/g' <<< "$name")
-            [ "$name" = "$safe" ] || mv "$f" "out/$safe"
-          done
-          ls -lh out
+        run: .github/scripts/run-build.sh "$IMAGE" "$PKG" out --cache "$CACHE_TYPE"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -273,19 +237,11 @@ jobs:
           PACKAGER: "RiverOnVenus <aur@zhui.dev>"
         run: |
           set -euo pipefail
+          source .github/scripts/lib.sh
           shopt -s nullglob
           mkdir -p local-repo stage2-out
 
-          refresh_local_db() {
-            local pkgs=(local-repo/*.pkg.tar.zst)
-            if [ ${#pkgs[@]} -gt 0 ]; then
-              docker run --rm --network=none --user "$(id -u):$(id -g)" \
-                -v "$PWD/local-repo:/local-repo" \
-                "$IMAGE" bash -c 'cd /local-repo && rm -f ci-local.db* ci-local.files* && repo-add ci-local.db.tar.gz *.pkg.tar.zst'
-            fi
-          }
-
-          refresh_local_db
+          refresh_local_db "$IMAGE" local-repo
 
           read -r -a pkgs <<< "$STAGE2_PACKAGES"
           built=()
@@ -293,28 +249,13 @@ jobs:
 
           for pkg in "${pkgs[@]}"; do
             echo "::group::Stage 2 build: $pkg"
-            rm -rf out "$RUNNER_TEMP/work"
-            mkdir -p out "$RUNNER_TEMP/work"
-            if docker run --rm \
-              -e PACKAGER \
-              -e REPO_URL \
-              -e "HOST_UID=$(id -u)" \
-              -e "HOST_GID=$(id -g)" \
-              -v "$PWD/$pkg:/src:ro" \
-              -v "$PWD/.github/scripts/build-package.sh:/build-package.sh:ro" \
-              -v "$PWD/out:/out" \
-              -v "$PWD/local-repo:/local-repo:ro" \
-              -v "$RUNNER_TEMP/work:/work" \
-              "$IMAGE" bash /build-package.sh /src /out /local-repo; then
-              find out -mindepth 1 ! -type f -print -delete
+            if .github/scripts/run-build.sh "$IMAGE" "$pkg" out --local-repo local-repo; then
               for f in out/*.pkg.tar.zst; do
                 name=$(basename "$f")
-                safe=$(sed -e 's/[^A-Za-z0-9._-]/_/g' <<< "$name")
-                [ "$name" = "$safe" ] || mv "$f" "out/$safe"
-                cp "out/$safe" "stage2-out/$safe"
-                cp "out/$safe" "local-repo/$safe"
+                cp "$f" "stage2-out/$name"
+                cp "$f" "local-repo/$name"
               done
-              refresh_local_db
+              refresh_local_db "$IMAGE" local-repo
               built+=("$pkg")
             else
               echo "::error::stage 2 build failed for $pkg"
@@ -374,14 +315,10 @@ jobs:
             --jq '.artifacts[].name')
 
           read -r -a candidates <<< "$AUR_PACKAGES"
-          s2=()
-          if [ -n "${STAGE2_BUILT:-}" ]; then
-            read -r -a s2 <<< "$STAGE2_BUILT"
-          fi
           ready=()
           for pkg in "${candidates[@]}"; do
             if grep -qxF "pkg-$pkg" <<< "$artifacts" ||
-              { [ ${#s2[@]} -gt 0 ] && printf '%s\n' "${s2[@]}" | grep -qxF "$pkg"; }; then
+              [[ " ${STAGE2_BUILT:-} " == *" $pkg "* ]]; then
               ready+=("$pkg")
             else
               echo "$pkg did not build, not pushing it"
@@ -412,24 +349,8 @@ jobs:
           IMAGE: ${{ steps.img.outputs.image }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/srcinfo"
           read -r -a pkgs <<< "$PACKAGES"
-          docker run --rm --network=none --user "$(id -u):$(id -g)" \
-            -e HOME=/tmp \
-            -e BUILDDIR=/tmp/makepkg \
-            -e PKGDEST=/tmp/makepkg \
-            -e SRCDEST=/tmp/makepkg \
-            -e SRCPKGDEST=/tmp/makepkg \
-            -e LOGDEST=/tmp/makepkg \
-            -v "$PWD:/repo:ro" \
-            -v "$RUNNER_TEMP/srcinfo:/out" \
-            "$IMAGE" bash -euo pipefail -c '
-              mkdir -p /tmp/makepkg
-              for pkg in "$@"; do
-                mkdir -p "/out/$pkg"
-                (cd "/repo/$pkg" && makepkg --printsrcinfo > "/out/$pkg/.SRCINFO")
-              done
-            ' _ "${pkgs[@]}"
+          .github/scripts/generate-srcinfo.sh "$IMAGE" "$RUNNER_TEMP/srcinfo" "${pkgs[@]}"
 
       - name: Install SSH key
         if: steps.built.outputs.count != '0'
@@ -501,17 +422,7 @@ jobs:
               echo "::error::downloaded database is not a valid archive"
               exit 1
             fi
-            python3 - <<'PY'
-          import sys, tarfile
-          with tarfile.open("work/zhui-arch.db.tar.gz", "r:*") as tf:
-              found = any(
-                  m.name.endswith("/desc") and b"%NAME%" in (tf.extractfile(m).read() if tf.extractfile(m) else b"")
-                  for m in tf.getmembers()
-              )
-          if not found:
-              print("::error::downloaded database has no package entries", file=sys.stderr)
-              sys.exit(1)
-          PY
+            python3 .github/scripts/ci_common.py verify-db work/zhui-arch.db.tar.gz
           else
             echo "exists=0" >> "$GITHUB_OUTPUT"
           fi
@@ -526,16 +437,15 @@ jobs:
           image=$(resolve_image aur-builder archlinux:base-devel)
           echo "image=$image" >> "$GITHUB_OUTPUT"
 
-      # No token and no network in this step: it sources every PKGBUILD.
+      # No token, no network, and unprivileged: this step sources every PKGBUILD.
       - name: Reconcile database
         id: reconcile
         env:
           IMAGE: ${{ steps.img.outputs.image }}
         run: |
           set -euo pipefail
-          docker run --rm --network=none \
-            -e "HOST_UID=$(id -u)" \
-            -e "HOST_GID=$(id -g)" \
+          docker run --rm --network=none --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
             -v "$PWD:/repo:ro" \
             -v "$PWD/work:/work" \
             "$IMAGE" bash /repo/.github/scripts/reconcile-repo.sh /repo /work
@@ -546,23 +456,26 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_EXISTS: ${{ steps.fetch.outputs.exists }}
+          SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
           source .github/scripts/lib.sh
           shopt -s nullglob
           packages=(work/new/*.pkg.tar.zst)
 
-          if [ "${{ steps.fetch.outputs.exists }}" -eq 0 ]; then
+          if [ "$RELEASE_EXISTS" = "0" ]; then
             retry 3 5 gh release create zhui-arch \
               --title "zhui-arch package repository" \
               --notes "Personal pacman repository.
 
-          Server: ${{ github.server_url }}/${{ github.repository }}/releases/download/zhui-arch"
+          Server: ${SERVER_URL}/${GH_REPO}/releases/download/zhui-arch"
           fi
 
           # Upload packages first (up to 4 in parallel with retry), the database
           # last, so clients never see a database entry whose package is missing.
           if [ ${#packages[@]} -gt 0 ]; then
+            # shellcheck disable=SC2016
             printf '%s\0' "${packages[@]}" | xargs -0 -n 1 -P 4 -I {} bash -euo pipefail -c '
               source .github/scripts/lib.sh
               retry 3 5 gh release upload zhui-arch --clobber "$1"
@@ -571,29 +484,8 @@ jobs:
           retry 3 5 gh release upload zhui-arch --clobber work/zhui-arch.db work/zhui-arch.files
 
           # Extract every active filename from the updated DB before pruning.
-          python3 - <<'PY' > /tmp/keep
-          import sys, tarfile
-          names = set()
-          with tarfile.open("work/zhui-arch.db.tar.gz", "r:*") as tf:
-              for m in tf.getmembers():
-                  if not m.name.endswith("/desc"):
-                      continue
-                  fh = tf.extractfile(m)
-                  if fh is None:
-                      continue
-                  lines = fh.read().decode("utf-8", "replace").splitlines()
-                  for i, l in enumerate(lines):
-                      if l.strip() == "%FILENAME%" and i + 1 < len(lines):
-                          fn = lines[i + 1].strip()
-                          if fn:
-                              names.add(fn)
-          if not names:
-              print("refusing to prune: database has no entries", file=sys.stderr)
-              sys.exit(1)
-          names.update({"zhui-arch.db", "zhui-arch.files"})
-          for n in sorted(names):
-              print(n)
-          PY
+          python3 .github/scripts/ci_common.py db-filenames work/zhui-arch.db.tar.gz \
+            --include-db-files zhui-arch > /tmp/keep
 
           # Use paginated REST API so >100 release assets never truncate.
           release_id=$(retry 3 5 gh api "repos/$GH_REPO/releases/tags/zhui-arch" --jq '.id')
@@ -625,17 +517,21 @@ jobs:
             echo
             if [ -s work/added.txt ]; then
               echo "### Published"
-              sed 's/^/- `/' work/added.txt | sed 's/$/`/'
+              while IFS= read -r line; do
+                printf -- "- \`%s\`\n" "$line"
+              done < work/added.txt
               echo
             fi
             if [ -s work/removed.txt ]; then
               echo "### Removed from DB"
-              sed 's/^/- `/' work/removed.txt | sed 's/$/`/'
+              while IFS= read -r line; do
+                printf -- "- \`%s\`\n" "$line"
+              done < work/removed.txt
               echo
             fi
             if [ ${#pruned[@]} -gt 0 ]; then
               echo "### Pruned release assets"
-              printf -- '- `%s`\n' "${pruned[@]}"
+              printf -- "- \`%s\`\n" "${pruned[@]}"
               echo
             fi
           } >> "$GITHUB_STEP_SUMMARY"

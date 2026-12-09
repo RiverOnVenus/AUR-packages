@@ -175,7 +175,7 @@ jobs:
               jq -r '.[] | "| \(.pkgbase) | \((.message // "unknown error") | gsub("[|\r\n]+"; " ")) |"' "$vdir/failures.json"
               echo
             fi
-            if [ -s "$vdir/missing.txt" ] && [ -n "$(grep -v '^$' "$vdir/missing.txt")" ]; then
+            if [ -s "$vdir/missing.txt" ] && grep -qv '^$' "$vdir/missing.txt"; then
               echo "## Missing version checks"
               echo
               echo "These non-VCS packages have no \`.nvchecker.toml\`:"

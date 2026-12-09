@@ -76,3 +76,25 @@ resolve_image() {
   docker pull "$fallback" >&2
   echo "$fallback"
 }
+
+# Rebuild the temporary [ci-local] pacman database inside an offline,
+# unprivileged container so stage 2 builds resolve freshly built stage 1/2
+# packages first.
+refresh_local_db() {
+  local image=$1
+  local repo_dir=$2
+  local repo_abs
+  repo_abs=$(cd "$repo_dir" && pwd)
+  local pkgs=()
+  local saved_nullglob
+  saved_nullglob=$(shopt -p nullglob || true)
+  shopt -s nullglob
+  pkgs=("$repo_abs"/*.pkg.tar.zst)
+  eval "$saved_nullglob"
+  if [ ${#pkgs[@]} -gt 0 ]; then
+    docker run --rm --network=none --user "$(id -u):$(id -g)" \
+      -e HOME=/tmp \
+      -v "$repo_abs:/local-repo" \
+      "$image" bash -euo pipefail -c 'cd /local-repo && rm -f ci-local.db* ci-local.files* && repo-add ci-local.db.tar.gz *.pkg.tar.zst'
+  fi
+}

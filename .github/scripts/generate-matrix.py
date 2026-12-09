@@ -26,16 +26,7 @@ import time
 from collections import defaultdict, deque
 from pathlib import Path
 
-
-def parse_list(path: Path) -> list[str]:
-    if not path.is_file():
-        return []
-    out: list[str] = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        item = raw.split("#", 1)[0].strip()
-        if item:
-            out.append(item)
-    return out
+from ci_common import parse_list, parse_list_lines
 
 
 def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -65,6 +56,15 @@ def gh_last_success_sha(repo: str) -> str:
 def is_ancestor(older: str, newer: str) -> bool:
     res = run_cmd(["git", "merge-base", "--is-ancestor", older, newer], check=False)
     return res.returncode == 0
+
+
+def resolve_pr_base(pr_base: str, head: str) -> str:
+    """Resolve the merge-base between PR base and head so unrelated commits on
+    the target branch are excluded from the PR diff."""
+    res = run_cmd(["git", "merge-base", pr_base, head], check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout.strip()
+    return pr_base
 
 
 def all_package_dirs() -> list[str]:
@@ -219,12 +219,13 @@ def main() -> int:
     elif event == "pull_request":
         pr_base = os.environ.get("PR_BASE_SHA", "").strip()
         if pr_base:
-            base = pr_base
+            base = resolve_pr_base(pr_base, sha)
             scope = "diff"
-            print(f"diffing PR against base: {base}")
+            print(f"diffing PR against merge-base: {base} (base tip: {pr_base})")
 
     candidates: list[str] = []
     has_deletions = False
+    ci_changed = False
 
     if event == "workflow_dispatch" and requested:
         candidates = sorted(set(requested.split()))
@@ -241,6 +242,7 @@ def main() -> int:
     elif scope == "diff":
         diff_res = run_cmd(["git", "-c", "core.quotepath=false", "diff", "--name-only", base, sha])
         changed_all = [l for l in diff_res.stdout.splitlines() if l.strip()]
+        ci_changed = any(f.startswith(".github/") for f in changed_all)
         changed = [f for f in changed_all if not f.endswith("/.nvchecker.toml")]
 
         del_res = run_cmd(
@@ -259,10 +261,7 @@ def main() -> int:
             old_show = run_cmd(["git", "show", f"{base}:aur-packages.txt"], check=False)
             old_aur: set[str] = set()
             if old_show.returncode == 0:
-                for raw in old_show.stdout.splitlines():
-                    item = raw.split("#", 1)[0].strip()
-                    if item:
-                        old_aur.add(item)
+                old_aur = set(parse_list_lines(old_show.stdout.splitlines()))
             added_aur = aur_set - old_aur
             if added_aur:
                 print(f"newly whitelisted AUR packages: {', '.join(sorted(added_aur))}")
@@ -288,6 +287,7 @@ def main() -> int:
     write_output(
         {
             "count": str(len(build_pkgs)),
+            "all_packages": " ".join(build_pkgs),
             "stage1_count": str(len(stage1)),
             "matrix": json.dumps({"include": stage1_entries}, separators=(",", ":")),
             "stage2_count": str(len(stage2)),
@@ -295,6 +295,7 @@ def main() -> int:
             "aur_count": str(len(push_pkgs)),
             "aur_packages": " ".join(push_pkgs),
             "has_deletions": "true" if has_deletions else "false",
+            "ci_changed": "true" if ci_changed else "false",
         }
     )
     return 0
