@@ -1,0 +1,67 @@
+# Maintainer: Matt Harrison <matt@harrison.us.com>
+# Contributor: RiverOnVenus <aur@zhui.dev>
+
+pkgname=xtool
+pkgver=1.24.0
+pkgrel=1
+pkgdesc='Cross-platform Xcode replacement'
+arch=('x86_64')
+url='https://xtool.sh/'
+license=('MIT')
+depends=('libimobiledevice' 'libimobiledevice-glue' 'libplist' 'libusbmuxd' 'openssl' 'usbmuxd'
+         'swift-bin' 'unzip' 'xz' 'zlib')
+makedepends=('git' 'clang')
+source=("$pkgname-$pkgver.tar.gz::https://github.com/xtool-org/$pkgname/archive/refs/tags/$pkgver.tar.gz")
+b2sums=('c9544ed07d204671f46df64cfa777d26a8d3e6f1fd5b7cbd32c55b954c5ae47cbbb6765493166bd5848582ffab5239a106d539b0888ba5e1b4fc437b84e87078')
+
+build() {
+  cd "$pkgname-$pkgver"
+
+  # Without a git checkout the binary reports "unversioned"; upstream sets this
+  # to the release tag when building the AppImage.
+  export XTOOL_VERSION="$pkgver"
+
+  # swift-bin relocates the toolchain under /usr/lib/swift, so SwiftPM cannot
+  # locate the macro plugin and its plugin server by itself.
+  local swift swiftc runtime_path macros plugin_server
+  swift="$(command -v swift)"
+  swiftc="$(command -v swiftc)"
+  [[ -x $swift && -x $swiftc ]] || error 'swift and swiftc must be in PATH'
+
+  runtime_path="$("$swiftc" -print-target-info | sed -n 's/.*"runtimeResourcePath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  [[ -n $runtime_path ]] || error 'could not determine the Swift runtime resource path'
+
+  macros="$runtime_path/host/plugins/libSwiftMacros.so"
+  plugin_server="$runtime_path/host/libSwiftInProcPluginServer.so"
+  [[ -f $macros ]] || error "missing Swift macro plugin: $macros"
+  [[ -f $plugin_server ]] || error "missing Swift plugin server: $plugin_server"
+
+  export SWIFT_EXEC="$swiftc"
+  export SWIFT_DRIVER_SWIFT_EXEC="$swiftc"
+  # The driver appends this after SwiftPM's own -Xswiftc flags, so the
+  # swift-bin plugin paths take precedence over the unrelocated defaults.
+  export ADDITIONAL_SWIFT_DRIVER_FLAGS="-in-process-plugin-server-path $plugin_server -plugin-path $runtime_path/host/plugins"
+
+  "$swift" package resolve
+  # SwiftPM enables RELRO but not BIND_NOW, so the result is only partial RELRO.
+  "$swift" build -c release --product xtool \
+    -Xswiftc -plugin-path \
+    -Xswiftc "$runtime_path/host/plugins" \
+    -Xswiftc -load-plugin-library \
+    -Xswiftc "$macros" \
+    -Xswiftc -in-process-plugin-server-path \
+    -Xswiftc "$plugin_server" \
+    -Xswiftc -package-name \
+    -Xswiftc xtool \
+    -Xlinker -z \
+    -Xlinker now
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+
+  install -Dm755 .build/release/xtool "$pkgdir/usr/bin/xtool"
+  install -Dm644 Linux/xtool.desktop "$pkgdir/usr/share/applications/xtool.desktop"
+  install -Dm644 Linux/xtool.png "$pkgdir/usr/share/pixmaps/xtool.png"
+  install -Dm644 LICENSE.md "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
