@@ -4,7 +4,7 @@
 # Contributor: RiverOnVenus <aur@zhui.dev>
 
 pkgname=linuxqq-portable
-pkgver=3.2.36_55123
+pkgver=3.2.36_55539
 pkgrel=1
 epoch=1
 pkgdesc="Linux QQ based on Electron, sandboxed by portable"
@@ -18,7 +18,7 @@ options=('!strip' '!debug')
 
 _debver="${pkgver/_/-}"
 source=(
-  "linuxqq-${_debver}-amd64.deb::https://qqdl.gtimg.cn/qqfile/QQNT/9.9.38/beta/c5991759/linuxqq_${_debver}_amd64.deb"
+  "linuxqq-${_debver}-amd64.deb::https://qqdl.gtimg.cn/qqfile/QQNT/9.9.38/beta/005a66c9/linuxqq_${_debver}_amd64.deb"
   "linuxqq.sh"
   "linuxqq"
   "linuxqq-portable"
@@ -26,7 +26,7 @@ source=(
   "im.qq.app.desktop"
 )
 sha512sums=(
-  '19c52c9840fc68f4fac0a5ac6e88e636c1310fb03cd5ef5f2fa5982c1d37d7c0d9f82b29d2419400c99e09cee1b6a6c331353040e19fcd0ba76bd6973d8575bb'
+  'a6ac5d835c67de4c54b270c91bd3ff9c8b610c9cdf9a3c69faed9b46993da5d905e61d178f34fd886b10fccbbfc2126ae9c554e3c7659674d65d48c698d3bc19'
   '54dcd8ca94e7004501ef4132b5c6fddf432fec0fb20604610b5af9f8c447ee5285617adfd25e6ebb3e9ab5420d8929defaa425e1de591bf57f8f3e23ef319445'
   '81ae58f2a9256055d3b528bad1f1befb2511ae8e71a18d4fd4253d5a2c952483ca2c23b870f07c30df8ba28b850a1b147794a2240af4564e413a2b836b62bbb5'
   '101bee82427b1485ede203cabf8da1a21cbef03f24b1f632134c7bcbfc03a3025bf9244435118ead8ba63607340bc0c0eb1592d6e64284e89cc6eb5d111d3486'
