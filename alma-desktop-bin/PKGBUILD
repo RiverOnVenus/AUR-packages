@@ -2,7 +2,7 @@
 # Contributor: RiverOnVenus <aur@zhui.dev>
 
 pkgname=alma-desktop-bin
-pkgver=0.4.1898
+pkgver=0.4.2479
 pkgrel=1
 pkgdesc='AI provider orchestration desktop app'
 arch=('x86_64')
@@ -27,7 +27,7 @@ optdepends=(
 provides=('alma-desktop')
 conflicts=('alma-appimage')
 source=("https://github.com/yetone/alma-releases/releases/download/v${pkgver}/alma-${pkgver}-linux-amd64.deb")
-sha256sums=('4489c82eac8e045a7b5c2196f5ef5321c625048f45dc4a0b30f060ee5b7dddb7')
+sha256sums=('81944b78803ce041f42b70102d5a91ae796e3973afa620347dd41e21745cff1b')
 
 prepare() {
   # The payload member was data.tar.xz before 0.4.5xx; upstream now ships data.tar.gz.
