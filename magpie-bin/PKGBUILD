@@ -2,7 +2,7 @@
 # Contributor: RiverOnVenus <aur@zhui.dev>
 
 pkgname=magpie-bin
-pkgver=0.1.6233
+pkgver=0.1.6284
 pkgrel=1
 pkgdesc="One place to pick every AI coding agent's model"
 arch=('x86_64')
@@ -34,7 +34,7 @@ source_x86_64=(
 sha256sums=('79d2c8444715d4bc453ec4f8a0aaf2051a4c1ee5ac08f5bd2e5848aef87c7572'
             '9767db070d1839563e31682b7e06c29897af91c86fcee3e84dd4da51e2f191f8'
             '57437c6596e05a8fcfc42d4288c030aa00ed86b69fe35d464d69d7026150c704')
-sha256sums_x86_64=('0ef2ae3d24e2969fb8974789871fdfb1fc6e4ea8498dec0be34f322e7f2b065d')
+sha256sums_x86_64=('603a4a4bde0bc5faa77ae6546d884937c7b0ebeb6d1ee9f6127e29b170ab4c5a')
 
 package() {
   local _suffix=amd64
