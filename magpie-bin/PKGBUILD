@@ -2,7 +2,7 @@
 # Contributor: RiverOnVenus <aur@zhui.dev>
 
 pkgname=magpie-bin
-pkgver=0.1.6284
+pkgver=0.1.6356
 pkgrel=1
 pkgdesc="One place to pick every AI coding agent's model"
 arch=('x86_64')
@@ -32,9 +32,9 @@ source_x86_64=(
   "magpie-${pkgver}-amd64::https://github.com/yetone/magpie-releases/releases/download/v${pkgver}/magpie-linux-amd64"
 )
 sha256sums=('79d2c8444715d4bc453ec4f8a0aaf2051a4c1ee5ac08f5bd2e5848aef87c7572'
-            '9767db070d1839563e31682b7e06c29897af91c86fcee3e84dd4da51e2f191f8'
+            'b192accc30a159993cc7d6b907de4ef0a03665a3ede6d29adac24bd1376feb84'
             '57437c6596e05a8fcfc42d4288c030aa00ed86b69fe35d464d69d7026150c704')
-sha256sums_x86_64=('603a4a4bde0bc5faa77ae6546d884937c7b0ebeb6d1ee9f6127e29b170ab4c5a')
+sha256sums_x86_64=('57d8e72374f5b898a0ebf5d9ff1ffd05c607bb752ecab94671035f944ea23722')
 
 package() {
   local _suffix=amd64
