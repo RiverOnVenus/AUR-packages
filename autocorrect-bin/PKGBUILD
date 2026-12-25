@@ -5,12 +5,12 @@
 
 pkgname=autocorrect-bin
 pkgver=2.16.3
-pkgrel=3
+pkgrel=4
 pkgdesc="A linter and formatter for help you improve copywriting, to correct spaces, punctuations between CJK (Chinese, Japanese, Korean)."
 arch=("x86_64")
 url="https://github.com/huacnlee/autocorrect"
 license=("MIT")
-depends=("glibc" "gcc-libs")
+depends=("glibc" "libgcc")
 provides=("autocorrect=$pkgver")
 conflicts=("autocorrect")
 options=('!strip' '!debug')
