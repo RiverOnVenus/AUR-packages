@@ -2,7 +2,7 @@
 # Contributor: RiverOnVenus <aur@zhui.dev>
 
 pkgname=xtool
-pkgver=1.25.1
+pkgver=1.26.0
 pkgrel=1
 pkgdesc='Cross-platform Xcode replacement'
 arch=('x86_64')
@@ -12,7 +12,7 @@ depends=('libimobiledevice' 'libimobiledevice-glue' 'libplist' 'libusbmuxd' 'ope
          'swift-bin' 'unzip' 'xz' 'zlib')
 makedepends=('git' 'clang')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/xtool-org/$pkgname/archive/refs/tags/$pkgver.tar.gz")
-b2sums=('c6d72120906b922510b974a998b9acd1dbf10062913af882f7e446fcd021e481c2505ee8c87e1545d2708f0acfae4a29c51c4a78bebf8b6155047d551553991d')
+b2sums=('1d608567bf12720fe51acc74725b9e752fe8c830b7a655d53248edb15c63b10a3e0ecde3991a7fad274a4c591e5bfc98d099207e96cb43a2e45b4f354128fd29')
 
 build() {
   cd "$pkgname-$pkgver"
@@ -22,10 +22,14 @@ build() {
   export XTOOL_VERSION="$pkgver"
 
   # swift-bin relocates the toolchain under /usr/lib/swift, so SwiftPM cannot
-  # locate the macro plugin and its plugin server by itself.
+  # locate the macro plugin and its plugin server by itself. Invoke the real
+  # toolchain directory instead of the /usr/bin symlink: swift-driver derives
+  # those paths from its own location, while the driver name must stay swiftc.
   local swift swiftc runtime_path macros plugin_server
   swift="$(command -v swift)"
   swiftc="$(command -v swiftc)"
+  swift="$(dirname "$(readlink -f "$swift")")/${swift##*/}"
+  swiftc="$(dirname "$(readlink -f "$swiftc")")/${swiftc##*/}"
   [[ -x $swift && -x $swiftc ]] || error 'swift and swiftc must be in PATH'
 
   runtime_path="$("$swiftc" -print-target-info | sed -n 's/.*"runtimeResourcePath"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
