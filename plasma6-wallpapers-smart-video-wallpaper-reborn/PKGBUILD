@@ -2,8 +2,8 @@
 # Contributor: RiverOnVenus <aur@zhui.dev>
 _gitname=plasma-smart-video-wallpaper-reborn
 pkgname=plasma6-wallpapers-smart-video-wallpaper-reborn
-pkgver=2.17.0
-pkgrel=2
+pkgver=2.18.0
+pkgrel=1
 pkgdesc="Smart KDE Plasma 6 Wallpaper plugin to play videos on your Desktop/Lock Screen"
 arch=('x86_64')
 url="https://github.com/luisbocanegra/$_gitname"
@@ -12,7 +12,7 @@ depends=('plasma-workspace' 'plasma5support' 'qt6-multimedia' 'qt6-multimedia-ba
 makedepends=('cmake' 'extra-cmake-modules' 'gettext')
 # The release asset holds only the KPackage and lacks the compiled plugin.
 source=("$_gitname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('b0eaafe38d1263fa37c2338ec6d93a992f4a82e8d2060c560e7bb863ca97b80c')
+sha256sums=('851876f015fcda0d904ddb2be03a3499f9a3546c3d162847e4d8b960781dc6cc')
 
 build() {
   cmake -B build -S "$_gitname-$pkgver" \
