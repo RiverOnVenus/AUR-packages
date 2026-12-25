@@ -3,7 +3,7 @@
 # Contributor: Jack Chen <redchenjs@live.com>
 
 pkgname=motrix-bin
-pkgver=2.6.1
+pkgver=2.7.2
 pkgrel=1
 
 pkgdesc="A full-featured download manager (binary version)"
@@ -21,7 +21,7 @@ changelog="changelog.md"
 
 source=("https://github.com/agalwood/Motrix/releases/download/v${pkgver}/Motrix_${pkgver}_amd64.deb"
         "LICENSE::https://raw.githubusercontent.com/agalwood/Motrix/v${pkgver}/LICENSE")
-sha512sums=('cae6e90ed49e37325dc93d5f2d834be8d2be797aeda3cd65654e0ffc3694b102ffc1a2565266e0969aefc6b52374a09d0f0e866c8cff0ba74e17dac2a0c3d4ec'
+sha512sums=('e21be2db47f019818d2368f07807fe0cf97695612bfd60f7e522a3228a7965cdc0f3d72a5ab85e094a8e06605c0ea8616383ed75612f38b9dea485265a368367'
             '0c5155a42c4a624fe45199e604056a72843ce13550b998cabfdd492557e4bdb4f3736a0772b53017e670b6373c4fb423065d98f58d9d379be626b9024386c95b')
 
 package() {
