@@ -5,12 +5,12 @@
 
 pkgname=plasma6-wallpapers-wallpaper-engine-git
 pkgver=0.5.4.r118.gf1b86e1
-pkgrel=1
+pkgrel=2
 pkgdesc="A simple kde wallpaper plugin integrating wallpaper engine"
 arch=('x86_64')
 url="https://github.com/catsout/wallpaper-engine-kde-plugin"
 license=('GPL-2.0-only')
-depends=("gcc-libs" "glibc" "kcmutils" "kirigami" "libglvnd" "libplasma"
+depends=("libgcc" "libstdc++" "glibc" "kcmutils" "kirigami" "libglvnd" "libplasma"
          "lz4" "qt6-base" "vulkan-icd-loader")
 makedepends=("cmake" "extra-cmake-modules" "git" "mpv" "ninja" "vulkan-headers")
 optdepends=("mpv: alternative video backend")
