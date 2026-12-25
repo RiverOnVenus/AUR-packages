@@ -3,14 +3,16 @@
 
 pkgname=alma-desktop-bin
 pkgver=0.4.3059
-pkgrel=1
+pkgrel=2
 pkgdesc='AI provider orchestration desktop app'
 arch=('x86_64')
 options=('!debug')
 url='https://alma.now'
 license=('LicenseRef-custom')
 depends=(
-  'gcc-libs'
+  'libgcc'
+  'libgomp'
+  'libstdc++'
   'gtk3'
   'hicolor-icon-theme'
   'webkit2gtk-4.1'
