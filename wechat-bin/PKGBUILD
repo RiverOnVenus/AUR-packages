@@ -3,7 +3,7 @@
 
 pkgname=wechat-bin
 pkgver=4.1.13.26
-pkgrel=3
+pkgrel=4
 pkgdesc="微信是一种生活方式. This is a repackage of WeChat."
 arch=('x86_64')
 url="https://weixin.qq.com/"
@@ -24,7 +24,9 @@ depends=(
 	"libxkbcommon-x11"
 	"libxkbcommon"
 	"libxcb"
-	"gcc-libs"
+	"libatomic"
+	"libgcc"
+	"libstdc++"
 	"nspr"
 	"glibc"
 	"zlib"
