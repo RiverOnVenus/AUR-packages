@@ -1,7 +1,7 @@
 # Contributor: RiverOnVenus <aur@zhui.dev>
 
 pkgname=hongguo-desktop-bin
-pkgver=0.2.205
+pkgver=0.2.213
 pkgrel=1
 # Linux builds ship as linux-v<pkgver>-test.<n>. pkgver cannot carry that
 # suffix, so _testrel follows <n> while pkgrel stays for packaging changes.
@@ -30,7 +30,7 @@ provides=('hongguo-desktop')
 conflicts=('hongguo-desktop')
 options=('!debug')
 source=("https://github.com/aston314/hongguo-tv-releases/releases/download/linux-v${pkgver}-test.${_testrel}/hongguo-desktop-${pkgver}-x86_64.AppImage")
-sha256sums=('8fd55f17855db4768d82236347c0d32e20b9c6407b9634b379fa2fc0a54275ee')
+sha256sums=('bb683e529a4af6a4eaa392ea3de96f119d3e807220dd57016aa28bda1414eeab')
 
 prepare() {
   cd "$srcdir"
